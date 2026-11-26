@@ -274,6 +274,17 @@ fn mtpSetting(settings_json: []const u8) ?bool {
     return parsed.value.mtp;
 }
 
+/// The per-load `dfly_dir` setting (caller frees).
+fn dflyDirSetting(settings_json: []const u8) ?[]u8 {
+    if (settings_json.len == 0) return null;
+    const S = struct { dfly_dir: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    const d = parsed.value.dfly_dir orelse return null;
+    if (d.len == 0) return null;
+    return gpa.dupe(u8, d) catch null;
+}
+
 /// The tap directory `setting` names, or null for off: `MLX_SERVE_DIAG`'s bare token reads `1` and `=0` is off, so
 /// neither names a directory (arming on one writes a prompt's stream into `./1` or `./0`), and a value at the diag
 /// buffer's width may be a truncated path, which must not decide a directory either.
@@ -306,7 +317,10 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    const dfly_dir = dflyDirSetting(ctx.settings_json.slice());
+    defer if (dfly_dir) |d| gpa.free(d);
+    const mtp_opt: ?bool = if (dfly_dir != null) false else mtpSetting(ctx.settings_json.slice());
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dfly_dir == null and dsv41.dsparkWanted(&m.cfg, pair, mtp_opt), .dfly_dir = dfly_dir, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft.
     if (m.mdl.dspark) |*w| try @import("spec/markov.zig").warm(m.mdl.s, w.markov_embed, w.markov_head, w.conf, m.mdl.act, m.mdl.ds_block, m.mdl.cfg.hidden_size, true);
@@ -923,7 +937,10 @@ fn auxImportArrays(mp: *anyopaque, ids: abi.Span(u32), header: abi.Str, arrays: 
 /// The load reads its Engram tables from disk per lookup and drops the tensors it never loads
 /// (`dsv41.residentDiskBytes`); the `mtp` setting decides the DSpark stages.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), mtpSetting(settings_json.slice()), shards) catch |e| return Verdict.named(.failed, @errorName(e));
+    const dfly_dir = dflyDirSetting(settings_json.slice());
+    defer if (dfly_dir) |d| gpa.free(d);
+    const mtp_opt: ?bool = if (dfly_dir != null) false else mtpSetting(settings_json.slice());
+    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), mtp_opt, shards) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
 }
 

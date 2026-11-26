@@ -152,6 +152,11 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
         const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
         w.print("{s}\"kv_quant\":\"{s}\"", .{ if (w.end > 1) "," else "", kv.wireName() }) catch unreachable;
     }
+    if (config.dfly_dir) |d| {
+        if (w.end > 1) w.writeByte(',') catch unreachable;
+        w.writeAll("\"dfly_dir\":") catch unreachable;
+        std.json.Stringify.encodeJsonString(d, .{}, &w) catch unreachable;
+    }
     w.writeByte('}') catch unreachable;
     return w.buffered();
 }
@@ -1061,7 +1066,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     var why: abi.Verdict = .{};
     // A placeholder only the tokenizer names (RADIO's `<image>`) comes from the engine config, which read it.
     if (b.parsed.caps.images and b.parsed.placeholder_ids.image == 0) b.parsed.placeholder_ids.image = config.image_token_id;
-    var settings_buf: [128]u8 = undefined;
+    var settings_buf: [1024]u8 = undefined;
     const ceiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling();
     // A streamed bank's calibration applies only under this server's key; a key that cannot be read is none.
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;

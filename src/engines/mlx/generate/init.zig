@@ -127,7 +127,8 @@ pub fn initWithOptions(
         const ds_block = if (intree.dsv4(xfm)) |d| d.ds_block else if (intree.dsv41(xfm)) |d| d.ds_block else xfm.config.plugin.?.parsed.spec.native_block;
         const dspark_env_off = !dsparkEnabled();
         // A plugin whose drafter cannot hand the verify back accepts greedily: a sampled request runs serial.
-        const arm = if (!options.mtp_enabled or xfm.config.mtp_override == false)
+        const dfly_on = if (intree.dsv41(xfm)) |d| d.dfly != null else false;
+        const arm = if (!dfly_on and (!options.mtp_enabled or xfm.config.mtp_override == false))
             DsparkArm.off
         else if (native and !plugin_driver.nativeSplit(xfm) and dsparkArmFor(sampling, options.logprobs_n) == .stochastic)
             DsparkArm.off
@@ -136,10 +137,11 @@ pub fn initWithOptions(
         if (xfm.dsparkStages() > 0 and !dspark_env_off and arm != .off) {
             dspark_active = true;
             dspark_stochastic = arm == .stochastic;
+            const kind_name = if (dfly_on) "dfly2" else "dspark";
             if (dspark_stochastic) {
-                log.info("  spec=dspark (stochastic; {s} native draft stages, block={d})\n", .{ xfm.config.model_type, ds_block });
+                log.info("  spec={s} (stochastic; {s} draft stages, block={d})\n", .{ kind_name, xfm.config.model_type, ds_block });
             } else {
-                log.info("  spec=dspark ({s} native draft stages, block={d})\n", .{ xfm.config.model_type, ds_block });
+                log.info("  spec={s} ({s} draft stages, block={d})\n", .{ kind_name, xfm.config.model_type, ds_block });
             }
         } else {
             log.info("  spec=disabled ({s} serves serial-only)\n", .{xfm.config.model_type});

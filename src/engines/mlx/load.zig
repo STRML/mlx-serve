@@ -28,6 +28,7 @@ const plugin_head = @import("plugin/head.zig");
 const plugin_media = @import("plugin/media.zig");
 const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("spec/dflash/dflash.zig");
+const dfly2_mod = @import("../../plugins/deepseek_v41/spec/dfly2.zig");
 const round_cost_mod = @import("spec/round_cost.zig");
 const DflashModel = dflash_mod.DflashModel;
 const VisionEncoder = vision_mod.VisionEncoder;
@@ -92,6 +93,19 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         try doLoadGenOnInferenceThread(sch, params, modality);
         return;
     }
+    const chosen_drafter = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override);
+    var in_dir_drafter: ?[]u8 = if (chosen_drafter == null)
+        dflash_mod.resolveInDirDrafter(sch.io, sch.allocator, params.model_dir)
+    else
+        null;
+    defer if (in_dir_drafter) |p| sch.allocator.free(p);
+    const sidecar_probe: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
+    const is_dfly2 = params.config.isDsv41() and sidecar_probe.len > 0 and dfly2_mod.probeIsDfly2(sch.io, sch.allocator, sidecar_probe);
+    if (is_dfly2) params.config.dfly_dir = sidecar_probe;
+    defer if (is_dfly2) {
+        params.config.dfly_dir = null;
+    };
+
     const model_bytes = params.resident_model_bytes orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
@@ -103,18 +117,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // an actionable error, when free RAM clearly can't hold the weights + warmup
     // headroom — catches the common "restarted before the prior server released
     // its memory" case. Bypass with --skip-mem-preflight.
-    // The sidecar is resolved here so the preflight bills it with the weights:
-    // launch flags, then the per-model setting; otherwise the checkpoint's own
-    // `drafter/` subdir (dflash.resolveInDirDrafter). That is what makes the
-    // drafter a LOAD-time dependency rather than a launch flag: a hot model
-    // switch brings its own, and no pairing table has to decide which sidecar
-    // goes with which checkpoint.
-    const chosen_drafter = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override);
-    var in_dir_drafter: ?[]u8 = if (chosen_drafter == null)
-        dflash_mod.resolveInDirDrafter(sch.io, sch.allocator, params.model_dir)
-    else
-        null;
-    defer if (in_dir_drafter) |p| sch.allocator.free(p);
     makeRoomInRam(sch, params.entry.id, model_bytes);
     const live_before = mlxActiveBytes();
     if (!scheduler_mod.skip_mem_preflight) {
@@ -143,6 +145,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 });
                 sch.allocator.free(in_dir_drafter.?);
                 in_dir_drafter = null;
+                if (is_dfly2) params.config.dfly_dir = null;
             },
             .refuse => {
                 log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.{s}\n", .{
@@ -322,7 +325,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         d.deinit();
         sch.allocator.destroy(d);
     };
-    const drafter_found: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
+    const drafter_found: []const u8 = if (is_dfly2) "" else (chosen_drafter orelse in_dir_drafter orelse "");
     // A served model without the trunk's table and head (or layer capture) serves without its drafter.
     const drafter_dir: []const u8 = if (served and drafter_found.len > 0 and !xfm_ptr.plugin.?.drafters) blk: {
         log.warn("[plugin] {s}: the drafter at {s} needs the plugin's trunk_weight and layer capture: served without it\n", .{ xfm_ptr.plugin.?.table.name.slice(), drafter_found });

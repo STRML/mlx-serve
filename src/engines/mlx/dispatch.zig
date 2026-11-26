@@ -93,7 +93,7 @@ pub fn prefillsWholePrompt(self: *const Transformer) bool {
 /// DeepSeek's own DSpark draft stages (V4 or V4.1) loaded on this model.
 pub fn dsparkStages(self: *const Transformer) usize {
     if (intree.dsv4(self)) |m| return m.n_mtp;
-    if (intree.dsv41(self)) |m| return m.n_mtp;
+    if (intree.dsv41(self)) |m| return m.draftStages();
     if (plugin_driver.nativeStages(self) > 0) return plugin_driver.nativeStages(self);
     return 0;
 }

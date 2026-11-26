@@ -65,6 +65,8 @@ const ggemm = @import("prompt/gate_gemm.zig");
 const igroup = @import("prompt/idx_group.zig");
 /// the fused Markov chain (markov.zig): the draft's chain in B + 1 launches.
 const markov = @import("spec/markov.zig");
+/// DFly2 block-parallel speculative drafter (`DFlyDeepseekV41DraftModel`).
+pub const dfly2 = @import("spec/dfly2.zig");
 /// a round's bonus token's Engram
 /// rows read while its draft runs (`engramEarly`).
 const edec = @import("decode/engram_decode.zig");
@@ -334,7 +336,7 @@ pub const Lin = struct {
     }
 
     /// Rows `ids` of the table, dequantized to `dt`.
-    fn rows(self: *const Lin, sc: *Scope, ids: A, dt: mlx.mlx_dtype) !A {
+    pub fn rows(self: *const Lin, sc: *Scope, ids: A, dt: mlx.mlx_dtype) !A {
         if (self.ext != null) return error.Dsv41OutsideDense;
         if (self.s.ctx == null) return sc.astype(try sc.take(self.w, ids, 0), dt);
         return sc.keep(try embedding.gatherQuantizedRows(sc.s, self.w, self.s, self.b, ids, self.qp.group_size, self.qp.bits, self.qp.mode, none, .{ .value = dt, .has_value = true }));
@@ -455,6 +457,7 @@ pub const Dsv41Model = struct {
     /// The pack's routed experts live in a streamed bank: the trunk loads none (`InitOpts.streamed_experts`).
     streamed_experts: bool = false,
     dspark: ?DsparkW = null,
+    dfly: ?*dfly2.Dfly2 = null,
     hash: ?engram.Hash = null,
     token_map: []u32 = &.{},
     engrams: []EngramLayer = &.{},
@@ -553,6 +556,7 @@ pub const Dsv41Model = struct {
         // scratch_x1.zig: the prompt's regions let go with the model.
         sx1.releaseAll();
         if (self.dec_state) |*st| st.deinit();
+        if (self.dfly) |d| d.deinit();
         self.dropAhead();
         self.gpa.free(self.prompt);
         for (self.engrams) |*e| e.table.close();
@@ -651,6 +655,16 @@ pub const Dsv41Model = struct {
     fn isOwner(self: *const Dsv41Model, l: usize) bool {
         return self.isKvSource(l) and self.isIndexSource(l);
     }
+    /// Number of active draft stages (built-in DSpark or external DFly2).
+    pub fn draftStages(self: *const Dsv41Model) usize {
+        if (self.dfly) |d| return d.layers.len;
+        return self.n_mtp;
+    }
+
+    pub fn latestKvSource(self: *const Dsv41Model, l: usize) usize {
+        return self.latest(l, Dsv41Model.isKvSource);
+    }
+
     fn dsparkTarget(self: *const Dsv41Model, l: usize) ?usize {
         for (self.cfg.dsv4_dspark_target_layers[0..self.cfg.dsv4_n_dspark_target_layers], 0..) |t, k| {
             if (t == l) return k;
@@ -1807,6 +1821,8 @@ pub const InitOpts = struct {
     act: mlx.mlx_dtype = .bfloat16,
     /// Load the DSpark stages when the checkpoint ships them.
     dspark: bool = false,
+    /// External DFly2 drafter directory (skips built-in `mtp.*` DSpark stages).
+    dfly_dir: ?[]const u8 = null,
     /// This process's share of a two-Mac pair.
     pair: ?Pair = null,
     /// Tensor parallel: the weights hold this rank's slice of every expert and attention head (`Shard.axis`). Every
@@ -1840,8 +1856,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     const m = try gpa.create(Dsv41Model);
     errdefer gpa.destroy(m);
     const n_layers = cfg.num_hidden_layers;
-    // A tensor split's rank 0 holds the DSpark stages whole and drafts alone.
-    const n_stages: usize = if (opts.dspark and (opts.tp == null or opts.tp.?.rank == 0) and cfg.dsv4_dspark_block_size > 0 and (getOpt(w, "mtp.0.main_proj.weight", .{}) != null or (opts.quant != null and getOpt(w, "mtp.0.main_norm.weight", .{}) != null)))
+    // A tensor split's rank 0 holds the DSpark stages whole and drafts alone (skipped when DFly2 replaces them).
+    const n_stages: usize = if (opts.dfly_dir == null and opts.dspark and (opts.tp == null or opts.tp.?.rank == 0) and cfg.dsv4_dspark_block_size > 0 and (getOpt(w, "mtp.0.main_proj.weight", .{}) != null or (opts.quant != null and getOpt(w, "mtp.0.main_norm.weight", .{}) != null)))
         cfg.dsv4_n_compress_ratios - n_layers
     else
         0;
@@ -1998,6 +2014,15 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
         m.ds_block = cfg.dsv4_dspark_block_size;
     }
+    if (opts.dfly_dir) |dir| if (!worker and !tp_worker) {
+        m.dfly = try dfly2.loadDir(gpa, std.Io.Threaded.global_single_threaded.io(), dir, s, m.act);
+        m.ds_block = m.dfly.?.cfg.block_size - 1;
+        if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
+    };
+    errdefer if (m.dfly) |d| {
+        d.deinit();
+        m.dfly = null;
+    };
     if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir);
     {
         const k: usize = cfg.num_experts_per_tok;
@@ -2250,6 +2275,10 @@ pub const Rows = struct {
         if (self.buf.ctx != null) _ = mlx.mlx_array_free(self.buf);
     }
 
+    pub fn appendPub(self: *Rows, x: A, s: S) !void {
+        return self.append(x, s);
+    }
+
     fn append(self: *Rows, x: A, s: S) !void {
         const n = dim(x, 0);
         if (n == 0) return;
@@ -2282,7 +2311,7 @@ pub const Rows = struct {
     }
 
     /// Rows [0, n) (caller frees).
-    fn view(self: *const Rows, n: usize, s: S) !A {
+    pub fn view(self: *const Rows, n: usize, s: S) !A {
         var o = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(o);
         try mlx.check(mlx.mlx_slice(&o, self.buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(n), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
@@ -2305,6 +2334,10 @@ pub const Ring = struct {
 
     fn deinit(self: *Ring) void {
         _ = mlx.mlx_array_free(self.buf);
+    }
+
+    pub fn writePub(self: *Ring, x: A, p0: usize, s: S) !void {
+        return self.write(x, p0, s);
     }
 
     /// Rows for positions [p0, p0 + n); only the last `cap` can survive.
@@ -2331,7 +2364,7 @@ pub const Ring = struct {
     }
 
     /// Rows for positions [lo, hi) in order; `hi - lo <= cap`.
-    fn read(self: *const Ring, sc: *Scope, lo: usize, hi: usize) !A {
+    pub fn read(self: *const Ring, sc: *Scope, lo: usize, hi: usize) !A {
         std.debug.assert(hi - lo <= self.cap);
         var idx: [512]i32 = undefined;
         for (lo..hi, 0..) |p, k| idx[k] = @intCast(p % self.cap);
@@ -2366,6 +2399,8 @@ pub const Verify = struct {
     pend_kv: []A,
     pend_gate: []A,
     mh: A = none,
+    dfly_hidden: A = none,
+    dfly_topk: [dfly2.MAX_LAYERS]A = @splat(none),
 };
 
 pub const State = struct {
@@ -2378,6 +2413,10 @@ pub const State = struct {
     ds: []Ring = &.{},
     /// The last committed position's main hidden `[1, targets * dim]`.
     mh: A = none,
+    /// DFly2: the last committed position's post-norm final hidden `[1, dim]`.
+    dfly_last_hidden: A = none,
+    /// DFly2: the last committed position's top-k picks `[1, K]` per paired target index layer.
+    dfly_topk: [dfly2.MAX_LAYERS]A = @splat(none),
     verify: ?Verify = null,
     /// One prompt boundary awaiting transfer to the engine (or the excluded configuration's legacy resume).
     snap: ?Snap = null,
@@ -2404,6 +2443,11 @@ pub const State = struct {
         self.gpa.free(self.ds);
         self.hist.deinit(self.gpa);
         if (self.mh.ctx != null) _ = mlx.mlx_array_free(self.mh);
+        if (self.dfly_last_hidden.ctx != null) _ = mlx.mlx_array_free(self.dfly_last_hidden);
+        for (&self.dfly_topk) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = none;
+        };
         self.dropVerify();
     }
 
@@ -2416,6 +2460,10 @@ pub const State = struct {
             _ = mlx.mlx_array_free(x);
         };
         if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
+        if (v.dfly_hidden.ctx != null) _ = mlx.mlx_array_free(v.dfly_hidden);
+        for (v.dfly_topk) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
         self.gpa.free(v.comp_used);
         self.gpa.free(v.idx_used);
         self.gpa.free(v.pend_kv);
@@ -2441,6 +2489,8 @@ pub fn stateBytes(st: *const State) u64 {
     }
     for (st.ds) |r| bytes += arrayBytes(r.buf);
     if (st.snap) |*sn| bytes += sn.bytes();
+    bytes += arrayBytes(st.dfly_last_hidden);
+    for (st.dfly_topk) |x| bytes += arrayBytes(x);
     return bytes + arrayBytes(st.mh) + abl.retainedBytes(st.ablation);
 }
 
@@ -5096,6 +5146,14 @@ pub fn onehotPre(sc: *Scope, m: *const Dsv41Model, L: usize) !A {
     return sc.broadcast(try sc.astype(first, .float32), &.{ ci(L), ci(hc) });
 }
 
+pub fn embedIdsPub(m: *const Dsv41Model, sc: *Scope, ids: []const u32, dt: mlx.mlx_dtype) !A {
+    return embedIds(m, sc, ids, dt);
+}
+
+pub fn hostTokenPub(t: A) !u32 {
+    return hostToken(t);
+}
+
 /// The embedding rows of host `ids` in `dt`: the resident table's, or with the embedding pread the table's
 /// rows read from the pack (`embed_tab`), the same bf16 bytes.
 fn embedIds(m: *const Dsv41Model, sc: *Scope, ids: []const u32, dt: mlx.mlx_dtype) !A {
@@ -5440,11 +5498,19 @@ fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want:
         } else try commitMain(&sc, m, st, all, sp.p0);
     }
     if (want == .replay) {
+        if (m.dfly != null and m.norm.ctx != null) {
+            const k = sp.xs.len - 1;
+            const rows = dim(sp.xs[k], 0);
+            const hl = try hcCollapse(&sc, try sc.slice(sp.xs[k], 0, rows - 1, rows), try sc.slice(sp.pres[k], 0, rows - 1, rows));
+            hold(&st.dfly_last_hidden, try sc.rms(hl, m.norm, c.rms_norm_eps));
+        }
         var ev: std.ArrayList(A) = .empty;
         defer ev.deinit(gpa);
         for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
         for (st.ds) |r| try ev.append(gpa, r.buf);
         if (st.mh.ctx != null) try ev.append(gpa, st.mh);
+        if (st.dfly_last_hidden.ctx != null) try ev.append(gpa, st.dfly_last_hidden);
+        for (st.dfly_topk) |tk| if (tk.ctx != null) try ev.append(gpa, tk);
         try evalAll(ev.items);
         return none;
     }
@@ -5466,12 +5532,42 @@ fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want:
         h = try sc.concat(parts.items, 0);
     }
     // A tensor rank past 0 holds no head: its last stream stands in for the logits.
-    const logits = if (!m.hasHead()) try sc.astype(h, .float32) else if (exact_head) try headRows(&sc, m, h) else try sc.astype(try m.head.apply(&sc, try sc.rms(h, m.norm, c.rms_norm_eps)), .float32);
+    const logits = blk: {
+        if (!m.hasHead()) break :blk try sc.astype(h, .float32);
+        if (exact_head) {
+            if (m.dfly != null) {
+                const hn = try sc.rms(h, m.norm, c.rms_norm_eps);
+                if (st.verify) |*v| {
+                    v.dfly_hidden = sc.out(hn);
+                } else {
+                    const nr = dim(hn, 0);
+                    hold(&st.dfly_last_hidden, try sc.slice(hn, 0, nr - 1, nr));
+                }
+            }
+            break :blk try headRows(&sc, m, h);
+        }
+        const h_norm = try sc.rms(h, m.norm, c.rms_norm_eps);
+        if (m.dfly != null) {
+            if (st.verify) |*v| {
+                v.dfly_hidden = sc.out(h_norm);
+            } else {
+                const nr = dim(h_norm, 0);
+                hold(&st.dfly_last_hidden, if (nr == 1) h_norm else try sc.slice(h_norm, 0, nr - 1, nr));
+            }
+        }
+        break :blk try sc.astype(try m.head.apply(&sc, h_norm), .float32);
+    };
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
     for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
     for (st.ds) |r| try ev.append(gpa, r.buf);
+    if (st.dfly_last_hidden.ctx != null) try ev.append(gpa, st.dfly_last_hidden);
+    for (st.dfly_topk) |tk| if (tk.ctx != null) try ev.append(gpa, tk);
+    if (st.verify) |*v| {
+        if (v.dfly_hidden.ctx != null) try ev.append(gpa, v.dfly_hidden);
+        for (v.dfly_topk) |tk| if (tk.ctx != null) try ev.append(gpa, tk);
+    }
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
@@ -5481,6 +5577,28 @@ fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want:
 fn monoUs() i64 {
     const io = std.Io.Threaded.global_single_threaded.io();
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), 1000));
+}
+
+/// Record target layer `li`'s indexer top-k picks for DFly2 (full verify rows on `st.verify`, else last row on `st`).
+fn captureDflyTopk(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, li: usize, topk: A) !void {
+    const dfly = m.dfly orelse return;
+    const slot = dfly.targetIndexSlot(li) orelse return;
+    if (st.verify) |*v| {
+        hold(&v.dfly_topk[slot], topk);
+        return;
+    }
+    if (topk.ctx == null) {
+        hold(&st.dfly_topk[slot], none);
+        return;
+    }
+    const nr = dim(topk, 0);
+    if (nr <= 1) {
+        hold(&st.dfly_topk[slot], topk);
+        return;
+    }
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    hold(&st.dfly_topk[slot], try sc.slice(topk, 0, nr - 1, nr));
 }
 
 /// Layers [lo, hi) over every span of `sp`, one layer at a time; `held` is every array crossing
@@ -5510,6 +5628,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             hold(&sp.topks[k], sh.topk);
             hold(&sp.cands[k], sh.cand);
         }
+        try captureDflyTopk(m, gpa, st, li, sp.topks[n_spans - 1]);
         if (li + 1 == m.n_layers) if (m.stream_tap) |t| try t.record(m.s, m.n_layers, sp.xs);
         const decode = n_spans == 1 and sp.L <= region_rows;
         if (n_spans > 1 or (decode and li + 1 < hi)) {
@@ -6390,6 +6509,8 @@ pub const Snap = struct {
     layers: []LSnap,
     ds: []A,
     mh: A,
+    dfly_last_hidden: A = none,
+    dfly_topk: [dfly2.MAX_LAYERS]A = @splat(none),
     hist: []u32,
     /// False: a slice (`sliceSnap`). Its global rows and index keys stop at `n`; its windows, open groups and DSpark
     /// rows are the longer run's and `rewind` rebuilds them when it is restored.
@@ -6413,6 +6534,10 @@ pub const Snap = struct {
             _ = mlx.mlx_array_free(a);
         };
         if (self.mh.ctx != null) _ = mlx.mlx_array_free(self.mh);
+        if (self.dfly_last_hidden.ctx != null) _ = mlx.mlx_array_free(self.dfly_last_hidden);
+        for (self.dfly_topk) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
         if (self.ablation) |ab| ab.deinit();
         gpa.free(self.layers);
         gpa.free(self.ds);
@@ -6421,7 +6546,8 @@ pub const Snap = struct {
     }
 
     pub fn bytes(self: *const Snap) u64 {
-        var n = arrayBytes(self.mh);
+        var n = arrayBytes(self.mh) + arrayBytes(self.dfly_last_hidden);
+        for (self.dfly_topk) |x| n += arrayBytes(x);
         for (self.layers) |l| {
             n += arrayBytes(l.win) + arrayBytes(l.pend_kv) + arrayBytes(l.pend_gate);
             if (l.comp) |r| n += arrayBytes(r.buf);
@@ -6447,6 +6573,8 @@ pub const Snap = struct {
             .pend_gate = ref(l.pend_gate),
         };
         for (ds, self.ds) |*o, a| o.* = ref(a);
+        var dtk: [dfly2.MAX_LAYERS]A = @splat(none);
+        for (&dtk, self.dfly_topk) |*o, a| o.* = ref(a);
         return .{
             .gen = self.gen,
             .vision_key = self.vision_key,
@@ -6455,6 +6583,8 @@ pub const Snap = struct {
             .layers = layers,
             .ds = ds,
             .mh = ref(self.mh),
+            .dfly_last_hidden = ref(self.dfly_last_hidden),
+            .dfly_topk = dtk,
             .hist = hist,
             .whole = self.whole,
             .ablation = abl.retain(self.ablation),
@@ -6825,6 +6955,8 @@ fn applySnap(st: *State, sn: *const Snap) !void {
     }
     for (st.ds, sn.ds) |*r, b| hold(&r.buf, b);
     hold(&st.mh, sn.mh);
+    hold(&st.dfly_last_hidden, sn.dfly_last_hidden);
+    for (&st.dfly_topk, sn.dfly_topk) |*dst, src| hold(dst, src);
     st.hist.clearRetainingCapacity();
     try st.hist.appendSlice(st.gpa, sn.hist);
     st.n = sn.n;
@@ -6849,7 +6981,9 @@ pub fn stateFromSnapshot(m: *const Dsv41Model, gpa: std.mem.Allocator, sn: *cons
         .pend_gate = ref(saved.pend_gate),
     };
     for (ds, sn.ds) |*r, saved| r.* = .{ .buf = ref(saved), .cap = dim(saved, 0), .width = dim(saved, 1) };
-    return .{ .gpa = gpa, .n = sn.n, .layers = layers, .ds = ds, .hist = hist, .mh = ref(sn.mh), .ablation = abl.retain(sn.ablation), .variant = sn.variant };
+    var dtk: [dfly2.MAX_LAYERS]A = @splat(none);
+    for (&dtk, sn.dfly_topk) |*o, a| o.* = ref(a);
+    return .{ .gpa = gpa, .n = sn.n, .layers = layers, .ds = ds, .hist = hist, .mh = ref(sn.mh), .dfly_last_hidden = ref(sn.dfly_last_hidden), .dfly_topk = dtk, .ablation = abl.retain(sn.ablation), .variant = sn.variant };
 }
 
 /// Takes the armed snapshot once the state stands at its position.
@@ -6874,6 +7008,8 @@ pub fn snapshotStateIfDue(st: *State, gen: u64) !void {
         .pend_gate = ref(l.pend_gate),
     };
     for (ds, st.ds) |*o, r| o.* = ref(r.buf);
+    var dtk: [dfly2.MAX_LAYERS]A = @splat(none);
+    for (&dtk, st.dfly_topk) |*o, a| o.* = ref(a);
     if (st.snap) |*old| old.deinit(st.gpa);
     st.snap = .{
         .gen = gen,
@@ -6883,6 +7019,8 @@ pub fn snapshotStateIfDue(st: *State, gen: u64) !void {
         .layers = layers,
         .ds = ds,
         .mh = ref(st.mh),
+        .dfly_last_hidden = ref(st.dfly_last_hidden),
+        .dfly_topk = dtk,
         .hist = hist,
         .ablation = abl.retain(st.ablation),
         .variant = st.variant,
@@ -7130,13 +7268,30 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     defer gpa.free(rows);
     for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, sp.xs[k], sp.pres[k]);
     // A tensor rank past 0 holds no head: its last streams stand in for the logits.
-    const logits = if (!m.hasHead()) try sc.astype(try sc.concat(rows, 0), .float32) else try sc.astype(try m.head.apply(&sc, try sc.rms(try sc.concat(rows, 0), m.norm, c.rms_norm_eps)), .float32);
+    const logits = blk: {
+        if (!m.hasHead()) break :blk try sc.astype(try sc.concat(rows, 0), .float32);
+        const h_norm = try sc.rms(try sc.concat(rows, 0), m.norm, c.rms_norm_eps);
+        if (m.dfly != null) for (states, 0..) |st, k| {
+            const lo = offs[k];
+            const hi = offs[k + 1];
+            const mine = try sc.slice(h_norm, 0, lo, hi);
+            if (verify) {
+                st.verify.?.dfly_hidden = sc.out(mine);
+            } else {
+                const nr = hi - lo;
+                hold(&st.dfly_last_hidden, if (nr == 1) mine else try sc.slice(mine, 0, nr - 1, nr));
+            }
+        };
+        break :blk try sc.astype(try m.head.apply(&sc, h_norm), .float32);
+    };
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
     for (states) |st| {
         for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
         for (st.ds) |r| try ev.append(gpa, r.buf);
+        if (st.dfly_last_hidden.ctx != null) try ev.append(gpa, st.dfly_last_hidden);
+        for (st.dfly_topk) |tk| if (tk.ctx != null) try ev.append(gpa, tk);
     }
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
@@ -7164,6 +7319,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
             hold(&sp.pres[k], pre);
             hold(&sp.topks[k], sh.topk);
             hold(&sp.cands[k], sh.cand);
+            try captureDflyTopk(m, gpa, st, li, sh.topk);
         }
         return;
     }
@@ -7186,6 +7342,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
         o.* = try sc.keep(ssc.out(try attentionHeads(&ssc, m, st, li, try ssc.slice(a[3], 0, lo, hi), st.n, &sh, pj)));
         hold(&sp.topks[k], sh.topk);
         hold(&sp.cands[k], sh.cand);
+        try captureDflyTopk(m, gpa, st, li, sh.topk);
     }
     var ao: [1]A = undefined;
     try runRegion(&sc, m, li, .attn_out, &.{try sc.concat(heads, 0)}, &ao);
@@ -7238,6 +7395,7 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
         heads[k] = try attnDecode(sc, m, ly, try sc.slice(w.q, 0, lo, hi), ls.win, comp_rows, sh.topk, p0, scale, inv);
         hold(&sp.topks[k], sh.topk);
         hold(&sp.cands[k], sh.cand);
+        try captureDflyTopk(m, m.gpa, st, li, sh.topk);
     }
     var ao: [1]A = undefined;
     try runRegion(sc, m, li, .attn_out, &.{try sc.concat(heads[0..states.len], 0)}, &ao);
@@ -7317,9 +7475,9 @@ pub const DraftAhead = struct {
         };
     }
 };
-/// whether a draft can be launched ahead: the stages loaded.
+/// whether a draft can be launched ahead: the stages or DFly2 drafter loaded.
 pub fn draftAheadOk(m: *const Dsv41Model) bool {
-    return m.dspark != null and m.n_mtp > 0;
+    return (m.dspark != null and m.n_mtp > 0) or m.dfly != null;
 }
 /// whether `a` is the draft `dsparkDraft(m, _, st, t1)` would make now:
 /// the same token, the same position, the same state.
@@ -7368,6 +7526,10 @@ fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_l
 /// reads (the ids again otherwise).
 const DraftGraph = struct { ev: [3]A, want_conf: bool };
 fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool) !DraftGraph {
+    if (m.dfly) |d| {
+        const g = try dfly2.buildDraftGraph(sc, m, d, st, t1, keep_logits);
+        return .{ .ev = .{ g.toks, g.conf, g.logits }, .want_conf = true };
+    }
     // The draft runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
     m.ablation = st.ablation;
@@ -7456,6 +7618,15 @@ fn draftRead(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, t1: u32, 
 /// the Markov chain steps every state's row at once. `keep_logits` also copies the Markov-biased rows to the host.
 pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
     for (states) |st| if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+    if (m.dfly != null) {
+        var made: usize = 0;
+        errdefer for (out[0..made]) |*o| o.deinit(gpa);
+        for (states, t1s, out[0..states.len]) |st, t1, *o| {
+            o.* = try draftRows(m, gpa, st, t1, keep_logits);
+            made += 1;
+        }
+        return;
+    }
     if (agreed(states)) return draftBatchedUnder(m, gpa, states, t1s, keep_logits, out, if (states.len > 0) states[0].ablation else null);
     // States under different ablations draft one at a time, each under its own.
     var made: usize = 0;
@@ -7720,6 +7891,12 @@ pub fn finishVerify(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: 
     const v = &st.verify.?;
     if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
     if (v.mh.ctx != null) try commitMain(&sc, m, st, try sc.slice(v.mh, 0, 0, keep_n), v.n0);
+    if (keep_n > 0) {
+        if (v.dfly_hidden.ctx != null) hold(&st.dfly_last_hidden, try sc.slice(v.dfly_hidden, 0, keep_n - 1, keep_n));
+        for (v.dfly_topk, 0..) |tk, slot| {
+            if (tk.ctx != null) hold(&st.dfly_topk[slot], try sc.slice(tk, 0, keep_n - 1, keep_n));
+        }
+    }
 }
 
 pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
@@ -7768,7 +7945,62 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     return r;
 }
 
+/// Test-only: minimal Dsv41Model carrying Metal kernels + embed/head for `spec/dfly2.zig`'s Phase 0 oracle test.
+pub fn initMinimalForDflyTest(gpa: std.mem.Allocator, cfg: *const Config, embed_w: A, head_w: A, s: S) !*Dsv41Model {
+    const m = try gpa.create(Dsv41Model);
+    errdefer gpa.destroy(m);
+    m.* = .{
+        .gpa = gpa,
+        .s = s,
+        .cfg = cfg.*,
+        .act = .float32,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = try gpa.alloc(Layer, cfg.num_hidden_layers),
+        .n_layers = cfg.num_hidden_layers,
+        .vocab = cfg.vocab_size,
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+        .attn_dec_kernel = try buildKernel("dsv41_attn_decode", &ATTN_DEC_INS, &.{"out"}, ATTN_DEC_SOURCE, UNROPE_HEADER),
+        .attn_split_kernel = try buildKernel("dsv41_attn_split", &ATTN_INS, &.{ "pacc", "pm", "pl" }, ATTN_SPLIT_SOURCE, ""),
+        .attn_merge_kernel = try buildKernel("dsv41_attn_merge", &ATTN_MERGE_INS, &.{"out"}, ATTN_MERGE_SOURCE, UNROPE_HEADER),
+        .attn_softmax_kernel = try buildKernel("dsv41_attn_softmax", &ATTN_SOFTMAX_INS, &.{ "pw", "pc" }, ATTN_SOFTMAX_SOURCE, ""),
+        .idx_score_kernel = try buildIdxScoreKernel(),
+        .idx_tile_kernel = try buildKernel("dsv41_index_tile", &IDX_INS, &.{"scores"}, IDX_TILE_SOURCE, ""),
+        .gate_kernel = try buildKernel("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, GATE_SOURCE, ""),
+        .topk_kernel = try buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, TOPK_SOURCE, TOPK_HEADER),
+        .dense_f32x_kernel = try buildKernel("dsv41_dense_f32x", &.{ "x", "w" }, &.{"out"}, DENSE_F32X_SOURCE, ""),
+        .route_kernel = try buildKernel("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_SOURCE, ""),
+        .hc_mix_kernel = try buildKernel("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, HC_MIX_SOURCE, ""),
+        .hc_norm_kernel = try buildKernel("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, HC_NORM_SOURCE, ""),
+        .hc_stage_kernel = try buildKernel("dsv41_hc_stage", &HC_STAGE_INS, &HC_STAGE_OUTS, HC_STAGE_SOURCE, ""),
+        .hc_stage_x_kernel = try buildKernel("dsv41_hc_stage_x", &HC_STAGE_X_INS, &HC_STAGE_X_OUTS, HC_STAGE_X_SOURCE, ""),
+        .hc_split_kernel = try buildKernel("dsv41_hc_split", &.{ "z", "eps" }, &.{ "pre", "post", "comb" }, HC_SPLIT_SOURCE, ""),
+        .rope_kernel = try buildKernel("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER),
+        .rope_tail_only_kernel = try buildKernel("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, ""),
+        .kv_row_kernel = try buildKernel("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER),
+        .engram_kernel = try buildKernel("dsv41_engram", &ENGRAM_INS, &.{"out"}, ENGRAM_SOURCE, ""),
+        .moe_gu_kernel = try buildKernel("dsv41_moe_gu", &MOE_GU_INS, &.{"out"}, MOE_GU_SOURCE, MOE_HEADER),
+        .moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
+        .moe_act_kernel = try buildKernel("dsv41_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, ""),
+        .moe_combine_kernel = try buildKernel("dsv41_moe_combine", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, ""),
+    };
+    @memset(m.layers, std.mem.zeroes(Layer));
+    m.embed = .{ .w = try m.own(ref(embed_w)) };
+    m.head = .{ .w = try m.own(ref(head_w)) };
+    m.rope_plain = try buildRope(m, cfg.rope_theta, 0, 1, 0, 0);
+    m.rope_yarn = try buildRope(m, cfg.dsv4_compress_rope_theta, if (cfg.rope_yarn) cfg.yarn_orig_max_pos else 0, cfg.yarn_factor, cfg.yarn_beta_fast, cfg.yarn_beta_slow);
+    try probeHcThreads(gpa, m);
+    try probeTopkThreads(gpa, m);
+    return m;
+}
+
 // ── tests ────────────────────────────────────────────────────────────────
+
+comptime {
+    _ = dfly2;
+}
 
 const testing = std.testing;
 

@@ -545,6 +545,8 @@ pub const ModelConfig = struct {
     drafter_ctx_bytes_per_token: u64 = 0,
     /// `drafter` setting: null or "auto" = the in-dir probe, "off", or a path. Owned.
     drafter_override: ?[]const u8 = null,
+    /// Borrowed path to a DeepSeek-V4.1 DFly2 drafter resolved from `--drafter` (passed to the plugin via `settings_json`).
+    dfly_dir: ?[]const u8 = null,
     /// The plugin serving this pack and its parse (`engines/mlx/plugin/config.zig`); null = the legacy path.
     plugin: ?*plugin_config.Binding = null,
     /// The facts the legacy parse declares for its family; a served config reads its plugin's (`caps`,
