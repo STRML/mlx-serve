@@ -602,7 +602,11 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const t1 = self.next_token_id;
     var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
-    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, pol.plain.ms);
+    const cur_draft_ms = @as(f32, @floatFromInt(watch.read())) / @as(f32, std.time.ns_per_ms);
+    if (std.math.isFinite(cur_draft_ms) and cur_draft_ms > 0) {
+        pol.draft_ms = if (pol.draft_ms <= 0) cur_draft_ms else pol.draft_ms + 0.25 * (std.math.clamp(cur_draft_ms, pol.draft_ms * 0.5, pol.draft_ms * 2.0) - pol.draft_ms);
+    }
+    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDraftsWithDraft(d.confidence[0..d.len], &pol.calib, pol.plain.ms, pol.draft_ms);
     // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
     d.len = @min(d.len, dsv41_mod.maxVerifyDrafts(mdl));
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
@@ -627,10 +631,19 @@ pub fn sigmoid(x: f32) f32 {
 /// Drafts a DSpark round verifies: the prefix whose calibrated acceptance (the confidence head's logits through
 /// `calib`) buys the most tokens per ms of verify, on the verify ladder scaled to this request's plain step.
 pub fn dsparkVerifyDrafts(conf_logits: []const f32, calib: *const dflash_policy.Calibration, plain_ms: f32) usize {
+    return dsparkVerifyDraftsWithDraft(conf_logits, calib, plain_ms, 0);
+}
+
+/// Same as `dsparkVerifyDrafts`, adding already-spent `draft_ms` to every verify-width cost (`costs[1..]`) so
+/// a non-trivial draft cost is never discarded into a sunk-cost 1-row plain verify when drafts are moderately likely.
+pub fn dsparkVerifyDraftsWithDraft(conf_logits: []const f32, calib: *const dflash_policy.Calibration, plain_ms: f32, draft_ms: f32) usize {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(conf_logits.len, p.len);
     for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
-    const costs = dflash_policy.priorCosts(plain_ms);
+    var costs = dflash_policy.priorCosts(plain_ms);
+    if (std.math.isFinite(draft_ms) and draft_ms > 0) {
+        for (1..costs.len) |r| costs[r] += draft_ms;
+    }
     return dflash_policy.chooseRows(p[0..n], &costs).rows - 1;
 }
 

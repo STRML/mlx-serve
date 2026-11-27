@@ -65,6 +65,8 @@ pub const DflashPol = struct {
     copy: dflash_policy.CopyStats = .{},
     /// Since the last pipelined plain tick ended; null once any other kind of round has run.
     plain_watch: ?io_util.Stopwatch = null,
+    /// EMA of measured draft forward ms (used to include sunk draft cost in verify-width selection).
+    draft_ms: f32 = 0,
     /// A served drafter's rounds are chosen here, on the ladder its load timed; null = no ladder yet: plain steps.
     rounds: ?spec_rounds.Controller = null,
     /// Set on the request a load times its ladder with: the rounds it runs, and when the last one ended.

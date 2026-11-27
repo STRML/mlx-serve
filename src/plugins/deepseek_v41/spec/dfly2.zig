@@ -96,7 +96,7 @@ pub const DflyConfig = struct {
     o_lora_rank: usize = 1024,
     o_groups: usize = 8,
     moe_intermediate_size: usize = 2304,
-    top_k: usize = 6,
+    top_k: usize = 3,
     hc_mult: usize = 4,
     hc_sinkhorn_iters: usize = 20,
     hc_eps: f32 = 1e-6,
@@ -146,6 +146,10 @@ pub fn parseConfig(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u
     defer dir.close(io);
     const raw = try dir.readFileAlloc(io, "config.json", allocator, .limited(2 << 20));
     defer allocator.free(raw);
+    return parseConfigJson(allocator, raw);
+}
+
+pub fn parseConfigJson(allocator: std.mem.Allocator, raw: []const u8) !DflyConfig {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.Dfly2ConfigInvalid;
@@ -154,6 +158,11 @@ pub fn parseConfig(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u
     const dc_val = root.get("dfly_config") orelse return error.Dfly2ConfigInvalid;
     if (dc_val != .object) return error.Dfly2ConfigInvalid;
     const dc = dc_val.object;
+
+    // DFly2's 128-expert draft MoE uses top_k=3 (AngelSpec dfly2_dsv41_flash_draft_config.json,
+    // paper §5.1 ~1.1B active params, matching target dspark_num_experts_per_tok=3); HF's exported
+    // text_config copies the 384-expert target's num_experts_per_tok=6 verbatim, so never read it.
+    const top_k = jsonUsize(dc, "num_experts_per_tok", jsonUsize(tc, "dspark_num_experts_per_tok", 3));
 
     var cfg: DflyConfig = .{
         .block_size = jsonUsize(dc, "block_size", 6),
@@ -169,7 +178,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u
         .o_lora_rank = jsonUsize(tc, "o_lora_rank", 1024),
         .o_groups = jsonUsize(tc, "o_groups", 8),
         .moe_intermediate_size = jsonUsize(tc, "moe_intermediate_size", 2304),
-        .top_k = jsonUsize(tc, "num_experts_per_tok", 6),
+        .top_k = top_k,
         .hc_mult = jsonUsize(tc, "hc_mult", 4),
         .hc_sinkhorn_iters = jsonUsize(tc, "hc_sinkhorn_iters", 20),
         .hc_eps = @floatCast(jsonF64(tc, "hc_eps", 1e-6)),
@@ -266,6 +275,8 @@ pub const Dfly2 = struct {
     layers: []Layer,
     final_norm: A,
     hc: HiddenCorrection,
+    /// Top-K candidate count for hybrid lm_head scoring (0 = full vocab per slot).
+    topk_head: usize = 0,
     owned: std.ArrayList(A) = .empty,
 
     pub fn deinit(self: *Dfly2) void {
@@ -695,18 +706,27 @@ fn reshapeWoA(dfly: *Dfly2, l: Lin, og: usize, ol: usize) !Lin {
     return out;
 }
 
+fn topkHeadFromEnv() usize {
+    const raw = env.get(.MLX_SERVE_DFLY2_TOPK_HEAD) orelse return 0;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    return std.fmt.parseInt(usize, s, 10) catch 0;
+}
+
 pub fn loadDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, s: S, act: mlx.mlx_dtype) !*Dfly2 {
     const cfg = try parseConfig(gpa, io, dir_path);
     var sr = try ShardReader.openDir(gpa, io, dir_path);
     defer sr.deinit();
     const dense_bits = denseBitsFromEnv();
     const dfly = try loadFromReader(gpa, &cfg, &sr, s, act, dense_bits);
-    log.info("deepseek_v41: DFly2 drafter loaded from {s} (block={d}, layers={d}, kv={any}, dense_bits={d})\n", .{
+    dfly.topk_head = topkHeadFromEnv();
+    log.info("deepseek_v41: DFly2 drafter loaded from {s} (block={d}, layers={d}, top_k={d}, kv={any}, dense_bits={d}, topk_head={d})\n", .{
         dir_path,
         cfg.block_size,
         cfg.n_layers,
+        cfg.top_k,
         cfg.target_kv_layers[0..cfg.n_layers],
         dense_bits,
+        dfly.topk_head,
     });
     return dfly;
 }
@@ -1047,6 +1067,19 @@ pub fn buildDraftGraph(sc: *Scope, m: *Dsv41Model, dfly: *const Dfly2, st: *cons
         bk[0] = try dsv41.ropeTail(sc, m, kv0, dfly.rope_yarn.fwd, try sc.i(ci(pos0)), 1.0);
     }
 
+    // Optional Top-K hybrid lm_head (AngelSpec wrap_dflash.py:2154-2158): 1x batched full lm_head on
+    // h_final[1..B] -> top-K candidate rows per slot; per-slot correction scores only those K rows
+    // and scatters them back into base, saving (n_draft - 1) full-vocab lm_head GEMVs.
+    const use_topk_head = dfly.topk_head > 0 and m.head.ext == null;
+    var base_all: A = none;
+    var top_all: A = none;
+    var topk_k: usize = 0;
+    if (use_topk_head) {
+        base_all = try sc.astype(try m.head.apply(sc, try sc.slice(h_final, 0, 1, B)), .float32); // [n_draft, V]
+        topk_k = @min(dfly.topk_head, dim(base_all, -1));
+        top_all = try sc.astype(try sc.topk(base_all, topk_k), .int32); // [n_draft, K]
+    }
+
     var cur_tok = t1_gpu;
     for (1..B) |slot| {
         const slot_pos = try sc.i(ci(pos0 + slot));
@@ -1095,7 +1128,15 @@ pub fn buildDraftGraph(sc: *Scope, m: *Dsv41Model, dfly: *const Dfly2, st: *cons
         const h_corr = try sc.add(h_s, try sc.add(delta_mlp, delta_attn));
         rows_hcorr[slot - 1] = h_corr;
 
-        const row_logits = try sc.astype(try m.head.apply(sc, h_corr), .float32);
+        const row_logits = if (use_topk_head) blk: {
+            const base_s = try sc.slice(base_all, 0, slot - 1, slot); // [1, V] f32
+            const top_s_2d = try sc.slice(top_all, 0, slot - 1, slot); // [1, K] int32
+            const top_s_1d = try sc.reshape(top_s_2d, &.{ci(topk_k)}); // [K] int32
+            const w_sub = try m.head.rows(sc, top_s_1d, dfly.act); // [K, D] act
+            const corr_sub = try sc.astype(try sc.matmul(h_corr, try sc.t2(w_sub)), .float32); // [1, K] f32
+            var put_o = mlx.mlx_array_new();
+            break :blk try sc.res(mlx.mlx_put_along_axis(&put_o, base_s, top_s_2d, corr_sub, -1, sc.s), &put_o);
+        } else try sc.astype(try m.head.apply(sc, h_corr), .float32);
         rows_logits[slot - 1] = row_logits;
         cur_tok = try sc.astype(try sc.argmax(row_logits, -1), .int32);
         toks[slot - 1] = cur_tok;
@@ -1273,4 +1314,38 @@ test "dfly2 oracle: mtp_fusion + 3 MoE/MLA/mHC layers + hidden_correction + atte
     defer gpa.free(ref_toks);
     std.debug.print("dfly2 oracle draft_tokens: got={any} want={any}\n", .{ got_toks, ref_toks });
     try testing.expectEqualSlices(i32, ref_toks, got_toks);
+
+    // Also verify Top-K lm_head gather + scatter path matches full vocab identically when K == V (128).
+    dfly.topk_head = 128;
+    const out_tk = try buildDraftGraph(&sc, m, dfly, &st, t1, true);
+    try dsv41.evalAll(&.{ out_tk.toks, out_tk.logits });
+    try checkClose("draft_logits_topk128", out_tk.logits, &sr, "ref.draft_logits", 1e-3);
+    const tk_toks = try dsv41.hostI32(out_tk.toks);
+    defer gpa.free(tk_toks);
+    try testing.expectEqualSlices(i32, ref_toks, tk_toks);
+}
+
+test "dfly2 config parse: AngelSlim DS-V4.1-Flash-DFly2-B6 selects top_k=3" {
+    const raw =
+        \\{
+        \\  "architectures": ["DFlyDeepseekV41DraftModel"],
+        \\  "text_config": { "hidden_size": 5120, "n_routed_experts": 384, "num_experts_per_tok": 6, "sliding_window": 128, "routed_scaling_factor": 1.5 },
+        \\  "dfly_config": {
+        \\    "block_size": 6,
+        \\    "target_kv_layers": [28, 32, 36],
+        \\    "target_index_layers": [28, 32, 36],
+        \\    "index_topk": 512,
+        \\    "mask_token_id": 128799,
+        \\    "rope": { "theta": 160000.0, "original_seq_len": 65536, "factor": 16.0, "beta_fast": 32.0, "beta_slow": 1.0 },
+        \\    "mtp_fusion": "slot0",
+        \\    "hidden_correction": { "intermediate_size": 5120 },
+        \\    "attentive_correction": { "source_layer": -1, "block_keys": true, "block_mode": "gated", "block_kv_in": "hidden_embed", "max_block_slots": 16 }
+        \\  }
+        \\}
+    ;
+    const cfg = try parseConfigJson(testing.allocator, raw);
+    try testing.expectEqual(@as(usize, 3), cfg.top_k);
+    try testing.expectEqual(@as(usize, 3), cfg.n_layers);
+    try testing.expectEqualSlices(usize, &.{ 28, 32, 36 }, cfg.target_kv_layers[0..3]);
+    try testing.expectEqual(@as(u32, 128799), cfg.mask_token_id);
 }
