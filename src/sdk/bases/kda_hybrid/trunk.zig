@@ -768,13 +768,67 @@ const Loader = struct {
         return w;
     }
 
+    fn dequantOrSelf(l: *Loader, t: Triple, in_dim: u32) !Array {
+        if (t.s.ctx == null) return t.w;
+        const qp = resolve(l.c, t.w, t.s, in_dim);
+        const mode: [*:0]const u8 = switch (qp.mode) {
+            .mxfp4 => "mxfp4",
+            .nvfp4 => "nvfp4",
+            .mxfp8 => "mxfp8",
+            else => "affine",
+        };
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        const out_dt: mlx.mlx_dtype = if (t.s.ctx != null and (mlx.mlx_array_dtype(t.s) == .bfloat16 or mlx.mlx_array_dtype(t.s) == .float16))
+            mlx.mlx_array_dtype(t.s)
+        else
+            .bfloat16;
+        try mlx.check(mlx.mlx_dequantize(&out, t.w, t.s, t.b, mlx.mlx_optional_int.some(@intCast(qp.group_size)), mlx.mlx_optional_int.some(@intCast(qp.bits)), mode, .{}, .{ .value = out_dt, .has_value = true }, l.s));
+        return out;
+    }
+
     fn mla(l: *Loader, i: u32) !Mla {
         const c = l.c;
         var nb: [256]u8 = undefined;
+        const kv_b: Linear = if (l.has(try l.layerName(&nb, i, "attention.kv_b_proj.weight")))
+            try l.proj(try l.layerName(&nb, i, "attention.kv_b_proj"), c.mla_kv_lora_rank)
+        else blk: {
+            // mlx-lm / TensorFold packs store MLA's kv_b split as MultiLinear `embed_q` [H, latent, nope]
+            // and `unembed_out` [H, v, latent]. Reconstruct dense `kv_b_proj` [H * (nope + v), latent] once at load.
+            const eq = try l.triple(try l.layerName(&nb, i, "attention.embed_q"));
+            const un = try l.triple(try l.layerName(&nb, i, "attention.unembed_out"));
+            const eq_d = try l.dequantOrSelf(eq, c.mla_qk_nope_head_dim);
+            defer if (eq.s.ctx != null) {
+                _ = mlx.mlx_array_free(eq_d);
+            };
+            const un_d = try l.dequantOrSelf(un, c.mla_kv_lora_rank);
+            defer if (un.s.ctx != null) {
+                _ = mlx.mlx_array_free(un_d);
+            };
+            var k_half = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_half);
+            try mlx.check(mlx.mlx_swapaxes(&k_half, eq_d, 1, 2, l.s));
+            const parts = [_]Array{ k_half, un_d };
+            const pv = mlx.mlx_vector_array_new_data(&parts, 2);
+            defer _ = mlx.mlx_vector_array_free(pv);
+            var cube = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cube);
+            try mlx.check(mlx.mlx_concatenate_axis(&cube, pv, 1, l.s));
+            const rows: c_int = @intCast(c.num_attention_heads * (c.mla_qk_nope_head_dim + c.mla_v_head_dim));
+            var flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat);
+            try mlx.check(mlx.mlx_reshape(&flat, cube, &[_]c_int{ rows, @intCast(c.mla_kv_lora_rank) }, 2, l.s));
+            var flat_t = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat_t);
+            try mlx.check(mlx.mlx_transpose(&flat_t, flat, l.s));
+            const owned = try l.own(try array.materializedOwnedCopy(l.s, flat_t));
+            try mlx.check(mlx.mlx_array_eval(owned));
+            break :blk try l.lin(.{ .w = owned }, c.mla_kv_lora_rank);
+        };
         var w: Mla = .{
             .kv_a = try l.proj(try l.layerName(&nb, i, "attention.kv_a_proj_with_mqa"), c.hidden_size),
             .kv_a_norm = try l.tensor(try l.layerName(&nb, i, "attention.kv_a_layernorm.weight")),
-            .kv_b = try l.proj(try l.layerName(&nb, i, "attention.kv_b_proj"), c.mla_kv_lora_rank),
+            .kv_b = kv_b,
             .g = try l.proj(try l.layerName(&nb, i, "attention.g_proj"), c.hidden_size),
             .o = try l.proj(try l.layerName(&nb, i, "attention.dense"), c.num_attention_heads * c.mla_v_head_dim),
         };
