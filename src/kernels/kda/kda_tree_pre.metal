@@ -44,7 +44,8 @@ if (comp < 2) {
       pg_row[int(lane) * 4 + i] = metal::precise::exp(lower * gsig);
     } else {
       const GT apd_q = GT(apd);
-      const float sp = msv_log1p(metal::precise::exp(float(apd_q)));
+      const float af = float(apd_q);
+      const float sp = (af > 20.0f) ? af : msv_log1p(metal::precise::exp(af));
       pg_row[int(lane) * 4 + i] = float(GT(metal::precise::exp(-(ea * sp))));
     }
   }

@@ -119,7 +119,14 @@ fn limitList(cfg: std.json.ObjectMap, key: []const u8, out: *[128]u8) ParseError
 
 /// Ling 3.0's `Parsed` facts beside the shell.
 fn lingFacts(c: *const Config, p: *abi.Parsed) void {
-    const spec_tree = !c.streamed_bank and c.linear_conv_kernel_dim == 4 and c.linear_key_head_dim == 128 and c.linear_value_head_dim == 128;
+    const qk_dim = c.mla_qk_nope_head_dim + c.mla_qk_rope_head_dim;
+    const spec_tree = !c.streamed_bank and
+        c.linear_conv_kernel_dim == 4 and
+        c.linear_key_head_dim == 128 and
+        c.linear_value_head_dim == 128 and
+        c.linear_num_key_heads == c.linear_num_value_heads and
+        qk_dim > 0 and qk_dim % 32 == 0 and
+        c.mla_v_head_dim > 0 and c.mla_v_head_dim % 32 == 0;
     p.caps = .{ .moe = c.num_experts > 0, .dflash_capture = true, .spec_tree = spec_tree, .experts_stream = c.num_experts > 0 };
     if (c.streamed_bank) {
         family.bankFacts(p);

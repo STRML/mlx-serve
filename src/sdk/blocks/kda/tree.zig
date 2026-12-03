@@ -426,14 +426,95 @@ test "kda tree: non-DFS branchy 8-node tree matches serial decode bit for bit (b
     try testTreeParity(&parents, &kept, .float32, -5.0);
 }
 
-test "kda tree: wide 48-node UBTree-shaped tree matches serial decode bit for bit (bf16 and f32)" {
-    var parents: [48]i32 = undefined;
+test "kda tree: full MAX_SEQ (65-node) UBTree-shaped tree matches serial decode bit for bit (bf16 and f32)" {
+    var parents: [MAX_SEQ]i32 = undefined;
     parents[0] = -1;
-    for (1..48) |i| {
-        // Branching tree of depth up to 12 with sibling restarts.
-        parents[i] = if (i <= 12) @intCast(i - 1) else if (i <= 24) @intCast((i - 13) % 6) else @intCast((i - 25) % 12);
+    for (1..MAX_SEQ) |i| {
+        // Branching tree of depth up to 15 with sibling restarts across full MAX_SEQ=65 nodes.
+        parents[i] = if (i <= 15) @intCast(i - 1) else if (i <= 35) @intCast((i - 16) % 10) else @intCast((i - 36) % 15);
     }
-    const kept = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    const kept = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
     try testTreeParity(&parents, &kept, .bfloat16, -5.0);
     try testTreeParity(&parents, &kept, .float32, -5.0);
+}
+
+test "kda tree: softplus gate stays finite on large positive inputs (no exp->inf log1p NaN)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const h: c_int = 8;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const c: c_int = 3 * h * dk;
+    const parents = [_]i32{ -1, 0, 1, 0 };
+    const w: c_int = parents.len;
+    const big_a = try a.alloc(f32, @intCast(w * h * dk));
+    defer a.free(big_a);
+    @memset(big_a, 100.0);
+    const a_f = mlx.mlx_array_new_data(big_a.ptr, &[_]c_int{ 1, w, h * dk }, 3, .float32);
+    defer _ = mlx.mlx_array_free(a_f);
+    var a_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_in);
+    try mlx.check(mlx.mlx_astype(&a_in, a_f, .bfloat16, s));
+
+    var qkv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qkv);
+    try mlx.check(mlx.mlx_ones(&qkv, &[_]c_int{ 1, w, c }, 3, .bfloat16, s));
+    var b_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_in);
+    try mlx.check(mlx.mlx_zeros(&b_in, &[_]c_int{ 1, w, h }, 3, .bfloat16, s));
+    var conv0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv0);
+    try mlx.check(mlx.mlx_zeros(&conv0, &[_]c_int{ 1, 3, c }, 3, .bfloat16, s));
+    var conv_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_w);
+    try mlx.check(mlx.mlx_ones(&conv_w, &[_]c_int{ c, 4, 1 }, 3, .bfloat16, s));
+    var alog = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(alog);
+    try mlx.check(mlx.mlx_zeros(&alog, &[_]c_int{h}, 1, .float32, s));
+    var dtb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dtb);
+    try mlx.check(mlx.mlx_zeros(&dtb, &[_]c_int{h * dk}, 1, .float32, s));
+    var st0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(st0);
+    try mlx.check(mlx.mlx_ones(&st0, &[_]c_int{ 1, h, dv, dk }, 4, .float32, s));
+
+    var tab_buf: [6 * parents.len]i32 = undefined;
+    gdn_decode.treeTable(&parents, &tab_buf);
+    const tab = mlx.mlx_array_new_data(&tab_buf, &[_]c_int{tab_buf.len}, 1, .int32);
+    defer _ = mlx.mlx_array_free(tab);
+
+    const inv: f32 = 1.0 / @as(f32, @floatFromInt(dk));
+    const tree = (try recurTree(h, dk, dv, w, .{
+        .qkv = qkv,
+        .a = a_in,
+        .b = b_in,
+        .conv_state = conv0,
+        .ssm_state = st0,
+        .conv_w = conv_w,
+        .a_log_h = alog,
+        .dt_f32 = dtb,
+        .q_scale = inv,
+        .k_scale = @sqrt(inv),
+        .qk_eps = 1e-6,
+        .lower_bound = 0.0,
+    }, null, tab, s)) orelse return error.Declined;
+    defer {
+        _ = mlx.mlx_array_free(tree.y);
+        _ = mlx.mlx_array_free(tree.conv_input);
+        _ = mlx.mlx_array_free(tree.prework.k);
+        _ = mlx.mlx_array_free(tree.prework.v);
+        _ = mlx.mlx_array_free(tree.prework.gb);
+    }
+    var y32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y32);
+    try mlx.check(mlx.mlx_astype(&y32, tree.y, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(y32));
+    try mlx.check(mlx.mlx_array_eval(tree.prework.gb));
+    const yp = mlx.mlx_array_data_float32(y32).?;
+    for (0..@intCast(w * h * dv)) |i| try testing.expect(std.math.isFinite(yp[i]));
+    const gp = mlx.mlx_array_data_float32(tree.prework.gb).?;
+    for (0..@intCast(w * h * (dk + 4))) |i| {
+        if (i % @as(usize, @intCast(dk + 4)) <= @as(usize, @intCast(dk))) try testing.expect(std.math.isFinite(gp[i]));
+    }
 }

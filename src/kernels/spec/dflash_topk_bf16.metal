@@ -12,7 +12,8 @@
   threadgroup uint tg_tb2;
   threadgroup uint tg_above2;
   threadgroup atomic_uint tg_gt_cnt;
-  threadgroup atomic_uint tg_eq_cnt;
+  threadgroup uint sg_eq_cnt[16];
+  threadgroup uint tg_eq_done;
   threadgroup uint out_ord[K];
   threadgroup int out_id[K];
 
@@ -22,13 +23,14 @@
   }
   if (tid == 0u) {
     atomic_store_explicit(&tg_gt_cnt, 0u, memory_order_relaxed);
-    atomic_store_explicit(&tg_eq_cnt, 0u, memory_order_relaxed);
+    tg_eq_done = 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Pass 1: coarse 8-bit histogram over ordered bf16 key (NaN -> 0, -inf -> 0x007F, +inf -> 0xFF80).
+  // Pass 1: coarse 8-bit histogram over ordered bf16 key (NaN -> 0, -inf -> 0x007F, -0.0 == +0.0 -> 0x8000, +inf -> 0xFF80).
   for (int i = int(tid); i < V; i += NT) {
-    const ushort u = as_type<ushort>(x[i]);
+    const ushort raw = as_type<ushort>(x[i]);
+    const ushort u = (raw == 0x8000u) ? 0x0000u : raw;
     const uint ord = ((u & 0x7FFFu) > 0x7F80u) ? 0u : ((u & 0x8000u) ? uint(ushort(~u)) : (uint(u) | 0x8000u));
     atomic_fetch_add_explicit(&hist1[ord >> 8], 1u, memory_order_relaxed);
   }
@@ -53,7 +55,8 @@
   // Pass 2: collect strictly-above elements (< K) and build fine 8-bit histogram inside bucket `tb`.
   const uint tb = tg_tb;
   for (int i = int(tid); i < V; i += NT) {
-    const ushort u = as_type<ushort>(x[i]);
+    const ushort raw = as_type<ushort>(x[i]);
+    const ushort u = (raw == 0x8000u) ? 0x0000u : raw;
     const uint ord = ((u & 0x7FFFu) > 0x7F80u) ? 0u : ((u & 0x8000u) ? uint(ushort(~u)) : (uint(u) | 0x8000u));
     const uint hi = ord >> 8;
     if (hi > tb) {
@@ -84,28 +87,54 @@
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Pass 3: collect remaining elements inside bucket `tb` (lo > tb2 and up to need_eq ties at lo == tb2).
+  // Pass 3: collect remaining elements inside bucket `tb` (lo > tb2 and the lowest `need_eq` indices at lo == tb2).
   const uint tb2 = tg_tb2;
   const uint above2 = tg_above2;
   const uint need_eq = uint(K) - above2;
-  for (int i = int(tid); i < V; i += NT) {
-    const ushort u = as_type<ushort>(x[i]);
-    const uint ord = ((u & 0x7FFFu) > 0x7F80u) ? 0u : ((u & 0x8000u) ? uint(ushort(~u)) : (uint(u) | 0x8000u));
-    if ((ord >> 8) == tb) {
-      const uint lo = ord & 0xFFu;
-      if (lo > tb2) {
-        const uint pos = atomic_fetch_add_explicit(&tg_gt_cnt, 1u, memory_order_relaxed);
-        if (pos < uint(K)) {
-          out_ord[pos] = ord;
-          out_id[pos] = i;
+  const uint thresh_ord = (tb << 8) | tb2;
+  const uint sgi = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  for (int base = 0; base < V; base += NT) {
+    const int i = base + int(tid);
+    bool is_eq = false;
+    if (i < V) {
+      const ushort raw = as_type<ushort>(x[i]);
+      const ushort u = (raw == 0x8000u) ? 0x0000u : raw;
+      const uint ord = ((u & 0x7FFFu) > 0x7F80u) ? 0u : ((u & 0x8000u) ? uint(ushort(~u)) : (uint(u) | 0x8000u));
+      if ((ord >> 8) == tb) {
+        const uint lo = ord & 0xFFu;
+        if (lo > tb2) {
+          const uint pos = atomic_fetch_add_explicit(&tg_gt_cnt, 1u, memory_order_relaxed);
+          if (pos < uint(K)) {
+            out_ord[pos] = ord;
+            out_id[pos] = i;
+          }
+        } else if (lo == tb2) {
+          is_eq = true;
         }
-      } else if (lo == tb2) {
-        const uint slot = atomic_fetch_add_explicit(&tg_eq_cnt, 1u, memory_order_relaxed);
+      }
+    }
+    const uint done = tg_eq_done;
+    if (done < need_eq) {
+      const uint my_in_sg = simd_prefix_exclusive_sum(uint(is_eq));
+      const uint tot_sg = simd_sum(uint(is_eq));
+      if (lane == 0u) sg_eq_cnt[sgi] = tot_sg;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      uint prior = done;
+      for (uint s = 0u; s < sgi; ++s) prior += sg_eq_cnt[s];
+      if (is_eq) {
+        const uint slot = prior + my_in_sg;
         if (slot < need_eq) {
-          out_ord[above2 + slot] = ord;
+          out_ord[above2 + slot] = thresh_ord;
           out_id[above2 + slot] = i;
         }
       }
+      if (tid == 0u) {
+        uint chunk_tot = 0u;
+        for (uint s = 0u; s < 16u; ++s) chunk_tot += sg_eq_cnt[s];
+        tg_eq_done = done + chunk_tot;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -160,7 +160,8 @@ pub fn fitsAsym(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array) bool {
     if (@rem(qs[3], 32) != 0 or ks[3] != qs[3] or @rem(vs[3], 32) != 0) return false;
     if (ks[1] != vs[1] or ks[2] != vs[2] or @rem(qs[1], ks[1]) != 0) return false;
     const g = @divExact(qs[1], ks[1]);
-    return g * SPLIT * 32 <= 1024 and qs[2] >= 1 and qs[2] <= ASYM_MAX_ROWS and ks[2] >= qs[2];
+    const tg_bytes = g * SPLIT * (vs[3] + 2) * 4;
+    return g * SPLIT * 32 <= 1024 and tg_bytes <= 32768 and qs[2] >= 1 and qs[2] <= ASYM_MAX_ROWS and ks[2] >= qs[2];
 }
 
 /// Shared-prefix batched-W partial + merge for 2 <= W <= 16 and long prefixes (P >= 1024), avoiding Wx prefix KV DRAM reads.
@@ -719,4 +720,11 @@ test "row_attn: shared-prefix batched MLA tree (DK=192, DV=128, P=1200, W=16) an
     var uworst: f32 = 0;
     try mlx.check(mlx.mlx_array_item_float32(&uworst, umx));
     try testing.expect(uworst < 2e-2);
+
+    // fitsAsym must decline G=8, DV=256 where partial threadgroup memory (33,024 B) exceeds Metal's 32 KB cap.
+    const q_big = try randBf16(&.{ 1, 32, 4, 256 }, 51, s);
+    defer _ = mlx.mlx_array_free(q_big);
+    const kv_big = try randBf16(&.{ 1, 4, 16, 256 }, 52, s);
+    defer _ = mlx.mlx_array_free(kv_big);
+    try testing.expect(!fitsAsym(q_big, kv_big, kv_big));
 }

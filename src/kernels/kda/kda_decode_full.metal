@@ -130,6 +130,9 @@
       if (lane == 0) {
         ys[t][dv_idx] = T(out);
       }
+      for (int i = 0; i < n_per_t; ++i) {
+        state[i] = float(StT(state[i]));
+      }
     }
     for (int i = 0; i < n_per_t; ++i) {
       const int s_idx = n_per_t * dk_idx + i;

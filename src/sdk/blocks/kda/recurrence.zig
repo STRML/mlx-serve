@@ -698,7 +698,7 @@ test "kda decode step in two launches (9 and 16 rows) equals the one-row steps, 
     try kdaRowsCase(16);
 }
 
-test "kda decodeFull matches composed reference for bf16 and f32 state, bounded and softplus gates" {
+test "kda decodeFull matches f64 reference and multi-row equals serial T=1 for bf16 and f32 state, bounded and softplus" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const alloc = testing.allocator;
@@ -709,74 +709,246 @@ test "kda decodeFull matches composed reference for bf16 and f32 state, bounded 
     const off_a: c_int = 4 * qkv;
     const off_b: c_int = 5 * qkv;
     const proj_w: c_int = off_b + heads;
+    const toks: c_int = 4;
+    const qk_eps: f32 = 1e-6;
+    const norm_eps: f32 = 1e-6;
     var prng = std.Random.DefaultPrng.init(0x7DA1);
     const rnd = prng.random();
-    const mkRand = struct {
-        fn bf(a: std.mem.Allocator, r: std.Random, sh: []const c_int, scale: f32, st: mlx.mlx_stream) !mlx.mlx_array {
-            var n: usize = 1;
-            for (sh) |d| n *= @intCast(d);
+    const bf = struct {
+        fn round(x: f32) f32 {
+            const u: u32 = @bitCast(x);
+            return @bitCast((u +% 0x7fff +% ((u >> 16) & 1)) & 0xffff0000);
+        }
+        fn fillBf(a: std.mem.Allocator, r: std.Random, n: usize, scale: f32) ![]f32 {
             const buf = try a.alloc(f32, n);
-            defer a.free(buf);
+            for (buf) |*v| v.* = round(r.floatNorm(f32) * scale);
+            return buf;
+        }
+        fn fillF32(a: std.mem.Allocator, r: std.Random, n: usize, scale: f32) ![]f32 {
+            const buf = try a.alloc(f32, n);
             for (buf) |*v| v.* = r.floatNorm(f32) * scale;
+            return buf;
+        }
+        fn toArr(buf: []const f32, sh: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
             const f = mlx.mlx_array_new_data(buf.ptr, sh.ptr, @intCast(sh.len), .float32);
             defer _ = mlx.mlx_array_free(f);
             var out = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, st));
+            try mlx.check(mlx.mlx_astype(&out, f, dt, st));
             return out;
         }
-        fn f32a(a: std.mem.Allocator, r: std.Random, sh: []const c_int, scale: f32) !mlx.mlx_array {
-            var n: usize = 1;
-            for (sh) |d| n *= @intCast(d);
-            const buf = try a.alloc(f32, n);
-            defer a.free(buf);
-            for (buf) |*v| v.* = r.floatNorm(f32) * scale;
-            return mlx.mlx_array_new_data(buf.ptr, sh.ptr, @intCast(sh.len), .float32);
+        fn arrEq(a: mlx.mlx_array, b: mlx.mlx_array, st: mlx.mlx_stream) !bool {
+            var e = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(e);
+            try mlx.check(mlx.mlx_array_equal(&e, a, b, false, st));
+            try mlx.check(mlx.mlx_array_eval(e));
+            var same = false;
+            try mlx.check(mlx.mlx_array_item_bool(&same, e));
+            return same;
+        }
+        fn sig(x: f64) f64 {
+            return 1.0 / (1.0 + @exp(-x));
         }
     };
-    const proj = try mkRand.bf(alloc, rnd, &.{ 1, 1, proj_w }, 0.3, s);
+
+    const hu: usize = @intCast(heads);
+    const dku: usize = @intCast(dk);
+    const qkvu: usize = @intCast(qkv);
+    const np: usize = 3 * qkvu;
+    const pwu: usize = @intCast(proj_w);
+    const tu: usize = @intCast(toks);
+
+    const proj_v = try bf.fillBf(alloc, rnd, tu * pwu, 0.3);
+    defer alloc.free(proj_v);
+    const conv0_v = try bf.fillBf(alloc, rnd, 3 * np, 0.3);
+    defer alloc.free(conv0_v);
+    const convw_v = try bf.fillBf(alloc, rnd, np * 4, 0.2);
+    defer alloc.free(convw_v);
+    const alog_v = try bf.fillF32(alloc, rnd, hu, 0.4);
+    defer alloc.free(alog_v);
+    const dtb_v = try bf.fillF32(alloc, rnd, qkvu, 0.2);
+    defer alloc.free(dtb_v);
+    const normw_v = try bf.fillBf(alloc, rnd, dku, 0.5);
+    defer alloc.free(normw_v);
+    const st0_raw = try bf.fillF32(alloc, rnd, hu * dku * dku, 0.05);
+    defer alloc.free(st0_raw);
+
+    const proj = try bf.toArr(proj_v, &.{ 1, toks, proj_w }, .bfloat16, s);
     defer _ = mlx.mlx_array_free(proj);
-    const conv_st = try mkRand.bf(alloc, rnd, &.{ 1, 3, 3 * qkv }, 0.3, s);
+    const conv_st = try bf.toArr(conv0_v, &.{ 1, 3, 3 * qkv }, .bfloat16, s);
     defer _ = mlx.mlx_array_free(conv_st);
-    const conv_w = try mkRand.bf(alloc, rnd, &.{ 3 * qkv, 4, 1 }, 0.2, s);
+    const conv_w = try bf.toArr(convw_v, &.{ 3 * qkv, 4, 1 }, .bfloat16, s);
     defer _ = mlx.mlx_array_free(conv_w);
-    const a_log = try mkRand.f32a(alloc, rnd, &.{heads}, 0.4);
+    const a_log = mlx.mlx_array_new_data(alog_v.ptr, &[_]c_int{heads}, 1, .float32);
     defer _ = mlx.mlx_array_free(a_log);
-    const dt_bias = try mkRand.f32a(alloc, rnd, &.{qkv}, 0.2);
+    const dt_bias = mlx.mlx_array_new_data(dtb_v.ptr, &[_]c_int{qkv}, 1, .float32);
     defer _ = mlx.mlx_array_free(dt_bias);
-    const norm_w = try mkRand.bf(alloc, rnd, &.{dk}, 0.5, s);
+    const norm_w = try bf.toArr(normw_v, &.{dk}, .bfloat16, s);
     defer _ = mlx.mlx_array_free(norm_w);
 
+    const S_ref = try alloc.alloc(f64, dku * dku);
+    defer alloc.free(S_ref);
+    const q_buf = try alloc.alloc(f64, dku);
+    defer alloc.free(q_buf);
+    const k_buf = try alloc.alloc(f64, dku);
+    defer alloc.free(k_buf);
+    const v_buf = try alloc.alloc(f64, dku);
+    defer alloc.free(v_buf);
+    const y_buf = try alloc.alloc(f64, dku);
+    defer alloc.free(y_buf);
+    const g_buf = try alloc.alloc(f64, dku);
+    defer alloc.free(g_buf);
+
     for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |st_dt| {
-        const state_f = try mkRand.f32a(alloc, rnd, &.{ 1, heads, dk, dk }, 0.05);
-        defer _ = mlx.mlx_array_free(state_f);
-        var state = mlx.mlx_array_new();
+        const st0_v = try alloc.alloc(f32, st0_raw.len);
+        defer alloc.free(st0_v);
+        for (st0_v, st0_raw) |*d, x| d.* = if (st_dt == .bfloat16) bf.round(x) else x;
+        const state = try bf.toArr(st0_v, &.{ 1, heads, dk, dk }, st_dt, s);
         defer _ = mlx.mlx_array_free(state);
-        try mlx.check(mlx.mlx_astype(&state, state_f, st_dt, s));
+
         for ([_]f32{ -5.0, 0.0 }) |lb| {
-            const got = (try decodeFull(s, proj, off_z, off_a, off_b, heads, conv_st, conv_w, a_log, dt_bias, state, norm_w, 1e-6, lb, 1e-6)) orelse return error.Declined;
+            // Multi-row T=4 call must equal 4 serial T=1 calls bit-for-bit, and match the f64 host reference.
+            const got = (try decodeFull(s, proj, off_z, off_a, off_b, heads, conv_st, conv_w, a_log, dt_bias, state, norm_w, qk_eps, lb, norm_eps)) orelse return error.Declined;
             defer {
                 _ = mlx.mlx_array_free(got.y);
                 _ = mlx.mlx_array_free(got.conv_state);
                 _ = mlx.mlx_array_free(got.state);
             }
-            // Verify finite outputs, exact shapes, and dtypes for both bf16 and f32 state.
-            try testing.expectEqualSlices(c_int, &.{ 1, 1, qkv }, mlx.getShape(got.y));
+            try testing.expectEqualSlices(c_int, &.{ 1, toks, qkv }, mlx.getShape(got.y));
             try testing.expectEqualSlices(c_int, &.{ 1, 3, 3 * qkv }, mlx.getShape(got.conv_state));
             try testing.expectEqualSlices(c_int, &.{ 1, heads, dk, dk }, mlx.getShape(got.state));
             try testing.expectEqual(st_dt, mlx.mlx_array_dtype(got.state));
+
+            // 1. Check multi-row T=4 matches 4 serial T=1 steps bit-for-bit.
+            var cs_ser = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&cs_ser, conv_st);
+            defer _ = mlx.mlx_array_free(cs_ser);
+            var st_ser = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&st_ser, state);
+            defer _ = mlx.mlx_array_free(st_ser);
+            for (0..tu) |t| {
+                const tc: c_int = @intCast(t);
+                var p1 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(p1);
+                try mlx.check(mlx.mlx_slice(&p1, proj, &[_]c_int{ 0, tc, 0 }, 3, &[_]c_int{ 1, tc + 1, proj_w }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                const one = (try decodeFull(s, p1, off_z, off_a, off_b, heads, cs_ser, conv_w, a_log, dt_bias, st_ser, norm_w, qk_eps, lb, norm_eps)) orelse return error.Declined;
+                defer _ = mlx.mlx_array_free(one.y);
+                _ = mlx.mlx_array_free(cs_ser);
+                cs_ser = one.conv_state;
+                _ = mlx.mlx_array_free(st_ser);
+                st_ser = one.state;
+                var y_row = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(y_row);
+                try mlx.check(mlx.mlx_slice(&y_row, got.y, &[_]c_int{ 0, tc, 0 }, 3, &[_]c_int{ 1, tc + 1, qkv }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                try testing.expect(try bf.arrEq(y_row, one.y, s));
+            }
+            try testing.expect(try bf.arrEq(got.conv_state, cs_ser, s));
+            try testing.expect(try bf.arrEq(got.state, st_ser, s));
+
+            // 2. Check against exact f64 host reference for y, conv_state, and recurrent state.
             var y32 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(y32);
+            var cs32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cs32);
+            var st32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(st32);
             try mlx.check(mlx.mlx_astype(&y32, got.y, .float32, s));
+            try mlx.check(mlx.mlx_astype(&cs32, got.conv_state, .float32, s));
+            try mlx.check(mlx.mlx_astype(&st32, got.state, .float32, s));
             try mlx.check(mlx.mlx_array_eval(y32));
-            try mlx.check(mlx.mlx_array_eval(got.conv_state));
-            try mlx.check(mlx.mlx_array_eval(got.state));
-            const yp = mlx.mlx_array_data_float32(y32).?;
-            var non_zero = false;
-            for (0..@intCast(qkv)) |i| {
-                try testing.expect(std.math.isFinite(yp[i]));
-                if (yp[i] != 0.0) non_zero = true;
+            try mlx.check(mlx.mlx_array_eval(cs32));
+            try mlx.check(mlx.mlx_array_eval(st32));
+            const yg = mlx.mlx_array_data_float32(y32).?;
+            const csg = mlx.mlx_array_data_float32(cs32).?;
+            const stg = mlx.mlx_array_data_float32(st32).?;
+
+            var max_y: f64 = 0;
+            var max_s: f64 = 0;
+            var max_c: f64 = 0;
+            const q_sc: f64 = 1.0 / 128.0;
+            const k_sc: f64 = 1.0 / @sqrt(128.0);
+            for (0..hu) |hh| {
+                for (S_ref, st0_v[hh * dku * dku ..][0 .. dku * dku]) |*d, x| d.* = x;
+                const ea = @exp(@as(f64, alog_v[hh]));
+                for (0..tu) |t| {
+                    // Depthwise 4-tap conv1d + SiLU on q, k, v.
+                    for (0..3) |part| {
+                        const dst = if (part == 0) q_buf else if (part == 1) k_buf else v_buf;
+                        for (0..dku) |c| {
+                            const gc = part * qkvu + hh * dku + c;
+                            var acc: f64 = 0;
+                            for (0..4) |tap| {
+                                const pos = t + tap;
+                                const xv: f64 = if (pos < 3) conv0_v[pos * np + gc] else proj_v[(pos - 3) * pwu + gc];
+                                acc += xv * convw_v[gc * 4 + tap];
+                            }
+                            dst[c] = acc * bf.sig(acc);
+                        }
+                    }
+                    // Q/K RMSNorm + scales.
+                    var q_sq: f64 = 0;
+                    var k_sq: f64 = 0;
+                    for (0..dku) |c| {
+                        q_sq += q_buf[c] * q_buf[c];
+                        k_sq += k_buf[c] * k_buf[c];
+                    }
+                    const q_inv = 1.0 / @sqrt(q_sq / 128.0 + qk_eps);
+                    const k_inv = 1.0 / @sqrt(k_sq / 128.0 + qk_eps);
+                    for (0..dku) |c| {
+                        q_buf[c] = q_buf[c] * q_inv * q_sc;
+                        k_buf[c] = k_buf[c] * k_inv * k_sc;
+                    }
+                    // Per-channel decay gate and per-head beta.
+                    for (0..dku) |c| {
+                        const s1 = @as(f64, proj_v[t * pwu + @as(usize, @intCast(off_a)) + hh * dku + c]) + dtb_v[hh * dku + c];
+                        if (lb != 0.0) {
+                            g_buf[c] = @exp(@as(f64, lb) * bf.sig(ea * s1));
+                        } else {
+                            const sp = if (s1 > 20.0) s1 else @log(1.0 + @exp(s1));
+                            g_buf[c] = @exp(-ea * sp);
+                        }
+                    }
+                    const beta = bf.sig(proj_v[t * pwu + @as(usize, @intCast(off_b)) + hh]);
+                    // Vector-gated delta rule.
+                    for (0..dku) |r| {
+                        const row = S_ref[r * dku ..][0..dku];
+                        var kv_mem: f64 = 0;
+                        for (0..dku) |c| {
+                            row[c] *= g_buf[c];
+                            kv_mem += row[c] * k_buf[c];
+                        }
+                        const delta = (v_buf[r] - kv_mem) * beta;
+                        var out_r: f64 = 0;
+                        for (0..dku) |c| {
+                            row[c] += k_buf[c] * delta;
+                            out_r += row[c] * q_buf[c];
+                        }
+                        y_buf[r] = out_r;
+                    }
+                    // RMSNormGated: rms_norm(y, norm_w) * sigmoid(z).
+                    var y_sq: f64 = 0;
+                    for (0..dku) |c| y_sq += y_buf[c] * y_buf[c];
+                    const y_inv = 1.0 / @sqrt(y_sq / 128.0 + norm_eps);
+                    for (0..dku) |c| {
+                        const zv: f64 = proj_v[t * pwu + @as(usize, @intCast(off_z)) + hh * dku + c];
+                        const want = y_buf[c] * y_inv * normw_v[c] * bf.sig(zv);
+                        const got_v: f64 = yg[t * qkvu + hh * dku + c];
+                        max_y = @max(max_y, @abs(want - got_v));
+                    }
+                }
+                for (S_ref, stg[hh * dku * dku ..][0 .. dku * dku]) |want, got_v| max_s = @max(max_s, @abs(want - got_v));
             }
-            try testing.expect(non_zero);
+            for (0..3) |r| {
+                const pos = tu + r;
+                for (0..np) |gc| {
+                    const want: f64 = if (pos < 3) conv0_v[pos * np + gc] else proj_v[(pos - 3) * pwu + gc];
+                    max_c = @max(max_c, @abs(want - csg[r * np + gc]));
+                }
+            }
+            const y_tol: f64 = if (st_dt == .bfloat16) 0.03 else 0.02;
+            const s_tol: f64 = if (st_dt == .bfloat16) 0.02 else 2e-3;
+            try testing.expect(max_c == 0.0);
+            try testing.expect(max_y < y_tol);
+            try testing.expect(max_s < s_tol);
         }
     }
 }

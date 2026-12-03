@@ -5755,11 +5755,11 @@ test "ubtree: bind materializes deep codebooks and lattice applies depth-calibra
     for (lat_no_unary.unary) |u| try testing.expectEqual(@as(f32, 0.0), u);
 }
 
-test "ubtree topKRows: exact bf16 radix top-64 matches sorted reference including ties and -inf" {
+test "ubtree topKRows: exact bf16 radix top-64 matches sorted reference including ties, -0.0, and -inf" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const alloc = testing.allocator;
-    const M: usize = 3;
+    const M: usize = 4;
     const V: usize = 4096;
     const K: usize = 64;
     var raw = try alloc.alloc(f32, M * V);
@@ -5771,8 +5771,10 @@ test "ubtree topKRows: exact bf16 radix top-64 matches sorted reference includin
     for (0..V) |i| raw[V + i] = if (i < 100) 2.5 else if (i % 17 == 0) -std.math.inf(f32) else if (i % 29 == 0) std.math.nan(f32) else -3.0;
     raw[V + 500] = 9.0;
     raw[V + 1000] = 9.0;
-    // Row 2: all identical values.
+    // Row 2: all identical values (exercises deterministic lowest-ID tie-breaking across all 512-chunks).
     @memset(raw[2 * V .. 3 * V], -1.25);
+    // Row 3: -0.0 at lower indices vs +0.0 at higher indices (both must tie on value and sort by ascending id).
+    for (0..V) |i| raw[3 * V + i] = if (i < 40) -0.0 else if (i < 120) 0.0 else -1.0;
 
     const f32_arr = mlx.mlx_array_new_data(raw.ptr, &[_]c_int{ 1, M, V }, 3, .float32);
     defer _ = mlx.mlx_array_free(f32_arr);
@@ -5782,41 +5784,42 @@ test "ubtree topKRows: exact bf16 radix top-64 matches sorted reference includin
     var rt_f32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rt_f32);
     try mlx.check(mlx.mlx_astype(&rt_f32, bf_arr, .float32, s));
-
-    const got = (try topKRows(bf_arr, K, s)).?;
-    defer {
-        _ = mlx.mlx_array_free(got[0]);
-        _ = mlx.mlx_array_free(got[1]);
-    }
-    try mlx.check(mlx.mlx_array_eval(got[0]));
-    try mlx.check(mlx.mlx_array_eval(got[1]));
     try mlx.check(mlx.mlx_array_eval(rt_f32));
-    const got_ids = mlx.mlx_array_data_int32(got[0]).?;
-    const got_vals = mlx.mlx_array_data_float32(got[1]).?;
     const truth_all = mlx.mlx_array_data_float32(rt_f32).?;
 
     const Pair = struct { id: i32, val: f32 };
     var pairs = try alloc.alloc(Pair, V);
     defer alloc.free(pairs);
-    for (0..M) |r| {
-        for (0..V) |i| pairs[i] = .{ .id = @intCast(i), .val = truth_all[r * V + i] };
-        std.sort.pdq(Pair, pairs, {}, struct {
-            fn lt(_: void, a: Pair, b: Pair) bool {
-                const an = std.math.isNan(a.val);
-                const bn = std.math.isNan(b.val);
-                if (an != bn) return !an;
-                if (a.val != b.val) return a.val > b.val;
-                return a.id < b.id;
+
+    // Repeat 4 times to verify deterministic ascending-ID tie-breaking across GPU schedules.
+    for (0..4) |_| {
+        const got = (try topKRows(bf_arr, K, s)).?;
+        defer {
+            _ = mlx.mlx_array_free(got[0]);
+            _ = mlx.mlx_array_free(got[1]);
+        }
+        try mlx.check(mlx.mlx_array_eval(got[0]));
+        try mlx.check(mlx.mlx_array_eval(got[1]));
+        const got_ids = mlx.mlx_array_data_int32(got[0]).?;
+        const got_vals = mlx.mlx_array_data_float32(got[1]).?;
+
+        for (0..M) |r| {
+            for (0..V) |i| pairs[i] = .{ .id = @intCast(i), .val = truth_all[r * V + i] };
+            std.sort.pdq(Pair, pairs, {}, struct {
+                fn lt(_: void, a: Pair, b: Pair) bool {
+                    const an = std.math.isNan(a.val);
+                    const bn = std.math.isNan(b.val);
+                    if (an != bn) return !an;
+                    if (a.val != b.val) return a.val > b.val;
+                    return a.id < b.id;
+                }
+            }.lt);
+            for (0..K) |j| {
+                const gi = got_ids[r * K + j];
+                const gv = got_vals[r * K + j];
+                try testing.expectEqual(pairs[j].id, gi);
+                try testing.expectEqual(pairs[j].val, gv);
             }
-        }.lt);
-        for (0..K) |j| {
-            const gi = got_ids[r * K + j];
-            const gv = got_vals[r * K + j];
-            try testing.expect(gi >= 0 and gi < @as(i32, @intCast(V)));
-            try testing.expectEqual(pairs[j].val, gv);
-            try testing.expectEqual(truth_all[r * V + @as(usize, @intCast(gi))], gv);
-            // Verify uniqueness within row.
-            for (0..j) |p| try testing.expect(got_ids[r * K + p] != gi);
         }
     }
 }

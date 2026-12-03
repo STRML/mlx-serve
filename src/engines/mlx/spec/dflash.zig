@@ -28,6 +28,7 @@ const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const dflashTreeNodes = @import("dflash_tree.zig").dflashTreeNodes;
+const dflashTreeNodesFor = @import("dflash_tree.zig").dflashTreeNodesFor;
 const filteredProbsBlock = @import("../sampling/spec_sampling.zig").filteredProbsBlock;
 const mtpDepthPolicy = @import("mtp/ev_plan.zig").mtpDepthPolicy;
 const pldOneHotRow = @import("../sampling/spec_sampling.zig").pldOneHotRow;
@@ -243,7 +244,8 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         const committed = try allocator.alloc(u32, @min(prompt.len + gen.len + 1, DFLASH_COPY_WINDOW));
         defer allocator.free(committed);
         pld_index.tailWindow(committed, prompt, gen, t1);
-        if (pld_index.backedCopy(committed, dflashTreeNodes(m), DFLASH_COPY_MATCH)) |c| if (c.draft.len == dflashTreeNodes(m))
+        const copy_nodes = @min(dflashTreeNodes(m), dflashTreeNodesFor(xfm, model, m));
+        if (pld_index.backedCopy(committed, copy_nodes, DFLASH_COPY_MATCH)) |c| if (c.draft.len == copy_nodes)
             return try self.dflashTreeRound(allocator, model, dctx, null, null, t1, m, anchor_pos, kv_step_snap, serial, c.draft);
     }
 

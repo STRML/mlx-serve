@@ -57,7 +57,7 @@ pub fn dflashTreeNodes(m: u32) usize {
 
 /// Draft-node budget for a round: dense `rowExactArch` trunks stay within `DFLASH_TREE_W - 1` (15),
 /// while wide-tree MoE plugins (e.g. KDA `bailing_hybrid`) with a UBTree sidecar can verify up to
-/// `min(ub.tree_budget, DFLASH_TREE_MAX_W - 1)` nodes (default `UBTREE_WIDE_DEFAULT_NODES`, overridable via `MLX_SERVE_UBTREE_BUDGET`).
+/// `min(ub.tree_budget, DFLASH_TREE_MAX_W - 1)` nodes (default `UBTREE_WIDE_DEFAULT_NODES`, overridable via `MLX_SERVE_DIAG=ubtree-budget=N`).
 pub fn dflashTreeNodesFor(xfm: *const transformer_mod.Transformer, model: *const DflashModel, m: u32) usize {
     const base = dflashTreeNodes(m);
     const ub = model.config.ubtree orelse return base;

@@ -82,8 +82,8 @@ pub fn tileLaneWeights(self: *Transformer) !u64 {
 /// follows a row's ancestors (row-exact kernels for `rowExactArch`, or a
 /// plugin declaring `Caps.spec_tree` with a bound drafter).
 pub fn specTreeSupported(self: *const Transformer) bool {
-    // The tree verify's GDN/KDA kernels are Metal-only; elsewhere a tree round fails, so draft chains.
-    const exact_ok = if (self.config.rowExactArch()) self.config.rowExactDecode() else self.config.dflash_bound;
+    // The tree verify's GDN/KDA and row-attention kernels require bf16 on Metal; elsewhere a tree round fails, so draft chains.
+    const exact_ok = if (self.config.rowExactArch()) self.config.rowExactDecode() else (self.config.dflash_bound and self.actDtype() == .bfloat16);
     const forward = if (self.config.plugin) |pb| self.plugin != null and pb.parsed.caps.spec_tree else self.moe_layers != null;
     return exact_ok and forward and self.rht == null and gdnDecodeRecurEnabled() and mlx.metalKernelsAvailable();
 }

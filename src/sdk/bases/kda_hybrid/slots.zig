@@ -99,11 +99,20 @@ pub fn putEntry(sl: Slots, i: usize, layer: u32, e: *kda_mod.Entry) !void {
     if (e.conv_state.ctx != null) try sl.setState(i, layer, .conv, e.conv_state);
     if (e.ssm_state.ctx != null) try sl.setState(i, layer, .ssm, e.ssm_state);
     if (e.spec_conv_input.ctx != null) try sl.setState(i, layer, .conv_input, e.spec_conv_input);
-    if (e.spec_state_seq.ctx != null) try sl.setState(i, layer, .state_seq, e.spec_state_seq);
-    if (e.spec_state_in.ctx != null) try sl.setState(i, layer, .state_in, e.spec_state_in);
-    if (e.spec_prework_k.ctx != null) try sl.setState(i, layer, .prework_k, e.spec_prework_k);
-    if (e.spec_prework_v.ctx != null) try sl.setState(i, layer, .prework_v, e.spec_prework_v);
-    if (e.spec_prework_gb.ctx != null) try sl.setState(i, layer, .prework_gb, e.spec_prework_gb);
+    if (e.spec_state_seq.ctx != null) {
+        try sl.setState(i, layer, .state_seq, e.spec_state_seq);
+        if (sl.state(i, layer, .prework_k).ctx != null) {
+            inline for (.{ abi.StateSlot.state_in, .prework_k, .prework_v, .prework_gb }) |slot|
+                try sl.setState(i, layer, slot, .{ .ctx = null });
+        }
+    }
+    if (e.spec_prework_k.ctx != null) {
+        try sl.setState(i, layer, .state_seq, .{ .ctx = null });
+        if (e.spec_state_in.ctx != null) try sl.setState(i, layer, .state_in, e.spec_state_in);
+        try sl.setState(i, layer, .prework_k, e.spec_prework_k);
+        if (e.spec_prework_v.ctx != null) try sl.setState(i, layer, .prework_v, e.spec_prework_v);
+        if (e.spec_prework_gb.ctx != null) try sl.setState(i, layer, .prework_gb, e.spec_prework_gb);
+    }
 }
 
 /// A KDA layer on slot `i`'s rows `x`; `capture` keeps a verify's per-row states.
