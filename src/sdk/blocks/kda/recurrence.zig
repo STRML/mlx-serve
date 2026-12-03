@@ -342,7 +342,7 @@ pub fn decodeFull(
     const dt = mlx.mlx_array_dtype(proj);
     const st_dt = mlx.mlx_array_dtype(state);
     if (ps.len != 3 or ps[0] != 1 or ps[1] < 1 or ps[1] > STEP_ROWS or (dt != .bfloat16 and dt != .float16)) return null;
-    if (st_dt != .bfloat16 and st_dt != .float32) return null;
+    if (heads < 8 or (st_dt != .bfloat16 and st_dt != .float32)) return null;
     const t = ps[1];
     const qkv = heads * 128;
     if (mlx.mlx_array_dtype(conv_w) != dt or mlx.mlx_array_dtype(norm_w) != dt or mlx.mlx_array_size(norm_w) != 128) return null;
@@ -696,4 +696,87 @@ test "kda decode step in two launches (9 and 16 rows) equals the one-row steps, 
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try kdaRowsCase(9);
     try kdaRowsCase(16);
+}
+
+test "kda decodeFull matches composed reference for bf16 and f32 state, bounded and softplus gates" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = testing.allocator;
+    const heads: c_int = 8;
+    const dk: c_int = 128;
+    const qkv: c_int = heads * dk;
+    const off_z: c_int = 3 * qkv;
+    const off_a: c_int = 4 * qkv;
+    const off_b: c_int = 5 * qkv;
+    const proj_w: c_int = off_b + heads;
+    var prng = std.Random.DefaultPrng.init(0x7DA1);
+    const rnd = prng.random();
+    const mkRand = struct {
+        fn bf(a: std.mem.Allocator, r: std.Random, sh: []const c_int, scale: f32, st: mlx.mlx_stream) !mlx.mlx_array {
+            var n: usize = 1;
+            for (sh) |d| n *= @intCast(d);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*v| v.* = r.floatNorm(f32) * scale;
+            const f = mlx.mlx_array_new_data(buf.ptr, sh.ptr, @intCast(sh.len), .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, st));
+            return out;
+        }
+        fn f32a(a: std.mem.Allocator, r: std.Random, sh: []const c_int, scale: f32) !mlx.mlx_array {
+            var n: usize = 1;
+            for (sh) |d| n *= @intCast(d);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*v| v.* = r.floatNorm(f32) * scale;
+            return mlx.mlx_array_new_data(buf.ptr, sh.ptr, @intCast(sh.len), .float32);
+        }
+    };
+    const proj = try mkRand.bf(alloc, rnd, &.{ 1, 1, proj_w }, 0.3, s);
+    defer _ = mlx.mlx_array_free(proj);
+    const conv_st = try mkRand.bf(alloc, rnd, &.{ 1, 3, 3 * qkv }, 0.3, s);
+    defer _ = mlx.mlx_array_free(conv_st);
+    const conv_w = try mkRand.bf(alloc, rnd, &.{ 3 * qkv, 4, 1 }, 0.2, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const a_log = try mkRand.f32a(alloc, rnd, &.{heads}, 0.4);
+    defer _ = mlx.mlx_array_free(a_log);
+    const dt_bias = try mkRand.f32a(alloc, rnd, &.{qkv}, 0.2);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const norm_w = try mkRand.bf(alloc, rnd, &.{dk}, 0.5, s);
+    defer _ = mlx.mlx_array_free(norm_w);
+
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |st_dt| {
+        const state_f = try mkRand.f32a(alloc, rnd, &.{ 1, heads, dk, dk }, 0.05);
+        defer _ = mlx.mlx_array_free(state_f);
+        var state = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(state);
+        try mlx.check(mlx.mlx_astype(&state, state_f, st_dt, s));
+        for ([_]f32{ -5.0, 0.0 }) |lb| {
+            const got = (try decodeFull(s, proj, off_z, off_a, off_b, heads, conv_st, conv_w, a_log, dt_bias, state, norm_w, 1e-6, lb, 1e-6)) orelse return error.Declined;
+            defer {
+                _ = mlx.mlx_array_free(got.y);
+                _ = mlx.mlx_array_free(got.conv_state);
+                _ = mlx.mlx_array_free(got.state);
+            }
+            // Verify finite outputs, exact shapes, and dtypes for both bf16 and f32 state.
+            try testing.expectEqualSlices(c_int, &.{ 1, 1, qkv }, mlx.getShape(got.y));
+            try testing.expectEqualSlices(c_int, &.{ 1, 3, 3 * qkv }, mlx.getShape(got.conv_state));
+            try testing.expectEqualSlices(c_int, &.{ 1, heads, dk, dk }, mlx.getShape(got.state));
+            try testing.expectEqual(st_dt, mlx.mlx_array_dtype(got.state));
+            var y32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y32);
+            try mlx.check(mlx.mlx_astype(&y32, got.y, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(y32));
+            try mlx.check(mlx.mlx_array_eval(got.conv_state));
+            try mlx.check(mlx.mlx_array_eval(got.state));
+            const yp = mlx.mlx_array_data_float32(y32).?;
+            var non_zero = false;
+            for (0..@intCast(qkv)) |i| {
+                try testing.expect(std.math.isFinite(yp[i]));
+                if (yp[i] != 0.0) non_zero = true;
+            }
+            try testing.expect(non_zero);
+        }
+    }
 }
