@@ -13,6 +13,7 @@ const plugin_head = @import("../../engines/mlx/plugin/head.zig");
 const mtpRun = @import("../../engines/mlx/plugin/proof_mtp.zig").mtpRun;
 const MtpHeadRef = @import("../../engines/mlx/spec/mtp_head_ref.zig").MtpHeadRef;
 const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
+const transformer_mod = @import("../../engines/mlx/transformer.zig");
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const driver = @import("../../engines/mlx/plugin/driver.zig");
 const File = @import("../../sdk/root.zig").fixture.File;
@@ -927,4 +928,154 @@ test "glm5_next served: a load's router hook gets each trunk routed layer's stor
     try testing.expectEqual(routed, ProbeRouter.calls);
     try testing.expectEqual(@as(?*anyopaque, &ProbeRouter.token), ProbeRouter.ctx_seen);
     try testing.expect(m.mtp.?.moe.router_hook == null);
+}
+
+
+test "bailing_hybrid served: draft-tree verify and commit match serial decode along every branch" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const files = try fixture.lingFiles(arena.allocator(), 11);
+    var p = try packOf(files);
+    defer p.deinit();
+    var b = try both.Both.openAs(&ling.table, &p, files[0].bytes, true, .none);
+    defer b.close();
+    const xfm = &b.xfm;
+    const s = xfm.s;
+    xfm.config.dflash_bound = true;
+    try testing.expect(xfm.config.plugin.?.parsed.caps.spec_tree);
+    try testing.expect(xfm.specTreeSupported());
+
+    const parents = [_]i32{ -1, 0, 1, 1, 3, 0, 5, 2 };
+    const depth = [_]i32{ 0, 1, 2, 2, 3, 1, 2, 3 };
+    const toks = [_]i32{ 12, 5, 19, 27, 8, 14, 3, 21 };
+    const kept_u = [_]u32{ 0, 1, 3, 4 };
+    const prompt_ids = [_]i32{ 1, 7, 13, 22, 9, 4, 18 };
+
+    const MakeLane = struct {
+        kv: transformer_mod.KVCache,
+        ssm: []transformer_mod.SSMCacheEntry,
+        off: usize,
+        ctx: transformer_mod.ForwardCtx,
+
+        fn init(al: std.mem.Allocator, x: *transformer_mod.Transformer) !@This() {
+            var self: @This() = .{
+                .kv = try transformer_mod.KVCache.init(al, &x.config, .{}),
+                .ssm = try al.alloc(transformer_mod.SSMCacheEntry, x.config.num_hidden_layers),
+                .off = 0,
+                .ctx = undefined,
+            };
+            for (self.ssm) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+            self.ctx = .{ .cache = &self.kv, .moe_seq_offset = &self.off, .ssm_entries = self.ssm };
+            return self;
+        }
+        fn deinit(self: *@This(), al: std.mem.Allocator) void {
+            self.kv.deinit();
+            for (self.ssm) |*e| {
+                transformer_mod.ssmFreeSpecCapture(e);
+                if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+                if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+            }
+            al.free(self.ssm);
+        }
+        fn maxDiff(x: mlx.mlx_array, y: mlx.mlx_array, st: mlx.mlx_stream) !f32 {
+            var a32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a32);
+            var b32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(b32);
+            try mlx.check(mlx.mlx_astype(&a32, x, .float32, st));
+            try mlx.check(mlx.mlx_astype(&b32, y, .float32, st));
+            var d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(d);
+            try mlx.check(mlx.mlx_subtract(&d, a32, b32, st));
+            var ad = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ad);
+            try mlx.check(mlx.mlx_abs(&ad, d, st));
+            var mx_ = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mx_);
+            try mlx.check(mlx.mlx_max(&mx_, ad, false, st));
+            var out: f32 = 0;
+            try mlx.check(mlx.mlx_array_item_float32(&out, mx_));
+            return out;
+        }
+    };
+
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    var lane = try MakeLane.init(a, xfm);
+    defer lane.deinit(a);
+    const prompt = try g.fromSlice(i32, &prompt_ids, &.{ 1, prompt_ids.len });
+    _ = try g.adopt(try xfm.forwardWith(&lane.ctx, prompt));
+    const anchor = lane.off;
+
+    const tree = Generator.specTreeFor(&parents, &depth, 3);
+    defer tree.deinit();
+    var cap_out = [2]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+    defer for (cap_out) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    var cl = transformer_mod.CaptureLayers{ .ids = &.{ 0, 1 }, .out = &cap_out };
+    lane.ctx.capture_layers = &cl;
+    lane.ctx.capture_ssm_seq = true;
+    lane.ctx.tree = &tree;
+    lane.ctx.pipeline_build = 1;
+    const tree_logits = try g.adopt(try xfm.forwardWith(&lane.ctx, try g.fromSlice(i32, &toks, &.{ 1, toks.len })));
+    lane.ctx.capture_layers = null;
+    lane.ctx.capture_ssm_seq = false;
+    lane.ctx.tree = null;
+    lane.ctx.pipeline_build = 0;
+
+    try testing.expect(lane.ssm[0].spec_prework.k.ctx != null);
+    try testing.expect(lane.ssm[0].spec_state_in.ctx != null);
+
+    // Every tree row's logits match serial 1-row steps along its exact ancestor path.
+    const vocab = ops.shape(tree_logits)[2];
+    for (0..toks.len) |r| {
+        var path_toks: [4]i32 = undefined;
+        const d: usize = @intCast(depth[r]);
+        var cur: i32 = @intCast(r);
+        var idx = d + 1;
+        while (cur >= 0) : (cur = parents[@intCast(cur)]) {
+            idx -= 1;
+            path_toks[idx] = toks[@intCast(cur)];
+        }
+        var ser = try MakeLane.init(a, xfm);
+        defer ser.deinit(a);
+        _ = try g.adopt(try xfm.forwardWith(&ser.ctx, prompt));
+        var ser_out: mlx.mlx_array = undefined;
+        for (path_toks[0 .. d + 1]) |t| {
+            ser_out = try g.adopt(try xfm.forwardWith(&ser.ctx, try g.fromSlice(i32, &.{t}, &.{ 1, 1 })));
+        }
+        const rc: c_int = @intCast(r);
+        const got_r = try g.slice(tree_logits, &.{ 0, rc, 0 }, &.{ 1, rc + 1, vocab });
+        try testing.expect(try MakeLane.maxDiff(got_r, ser_out, s) < 0.08);
+    }
+
+    // Commit the accepted path and check the next token matches serial decode.
+    const accepted = kept_u.len - 1;
+    var conv_rows: [3]i32 = undefined;
+    for (0..3) |i| {
+        const dd: i32 = @as(i32, @intCast(accepted)) - 2 + @as(i32, @intCast(i));
+        conv_rows[i] = if (dd < 0) dd + 3 else 3 + @as(i32, @intCast(kept_u[@intCast(dd)]));
+    }
+    var kept_i: [kept_u.len]i32 = undefined;
+    for (kept_u, &kept_i) |r, *k| k.* = @intCast(r);
+    const kv_step = lane.kv.step;
+    try lane.kv.compactRows(anchor, kept_u[1..], s);
+    try lane.kv.truncate(anchor + kept_u.len, s);
+    lane.kv.step = kv_step;
+    for (lane.ssm) |*e| {
+        try transformer_mod.ssmCommitTreePath(e, &kept_i, conv_rows, s);
+        transformer_mod.ssmFreeSpecCapture(e);
+    }
+    lane.off = anchor + kept_u.len;
+
+    const next_got = try g.adopt(try xfm.forwardWith(&lane.ctx, try g.fromSlice(i32, &.{15}, &.{ 1, 1 })));
+    var ser = try MakeLane.init(a, xfm);
+    defer ser.deinit(a);
+    _ = try g.adopt(try xfm.forwardWith(&ser.ctx, prompt));
+    for (kept_u) |r| _ = try g.adopt(try xfm.forwardWith(&ser.ctx, try g.fromSlice(i32, &.{toks[r]}, &.{ 1, 1 })));
+    const next_want = try g.adopt(try xfm.forwardWith(&ser.ctx, try g.fromSlice(i32, &.{15}, &.{ 1, 1 })));
+    try testing.expect(try MakeLane.maxDiff(next_got, next_want, s) < 0.08);
 }

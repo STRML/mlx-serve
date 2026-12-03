@@ -100,13 +100,22 @@ pub fn putEntry(sl: Slots, i: usize, layer: u32, e: *kda_mod.Entry) !void {
     if (e.ssm_state.ctx != null) try sl.setState(i, layer, .ssm, e.ssm_state);
     if (e.spec_conv_input.ctx != null) try sl.setState(i, layer, .conv_input, e.spec_conv_input);
     if (e.spec_state_seq.ctx != null) try sl.setState(i, layer, .state_seq, e.spec_state_seq);
+    if (e.spec_state_in.ctx != null) try sl.setState(i, layer, .state_in, e.spec_state_in);
+    if (e.spec_prework_k.ctx != null) try sl.setState(i, layer, .prework_k, e.spec_prework_k);
+    if (e.spec_prework_v.ctx != null) try sl.setState(i, layer, .prework_v, e.spec_prework_v);
+    if (e.spec_prework_gb.ctx != null) try sl.setState(i, layer, .prework_gb, e.spec_prework_gb);
 }
 
 /// A KDA layer on slot `i`'s rows `x`; `capture` keeps a verify's per-row states.
 pub fn kda(m: *trunk.Model, sl: Slots, i: usize, x: Array, la: *const trunk.Kda, layer: u32, batch: c_int, seq: c_int, is_prefill: bool, capture: bool) !Array {
+    return kdaTree(m, sl, i, x, la, layer, batch, seq, is_prefill, capture, null);
+}
+
+/// `kda` with an optional draft-tree parent table (`[6 * seq]` int32); non-null leaves prework for `ssmCommitTreePath`.
+pub fn kdaTree(m: *trunk.Model, sl: Slots, i: usize, x: Array, la: *const trunk.Kda, layer: u32, batch: c_int, seq: c_int, is_prefill: bool, capture: bool, tree_table: ?Array) !Array {
     var e = entryOf(sl, i, layer);
     errdefer e.deinit();
-    const y = try kda_mod.forward(m, x, la, &e, batch, seq, is_prefill, capture);
+    const y = try kda_mod.forwardTree(m, x, la, &e, batch, seq, is_prefill, capture, tree_table);
     errdefer _ = mlx.mlx_array_free(y);
     try putEntry(sl, i, layer, &e);
     return y;

@@ -14,16 +14,19 @@ const CK = 128;
 const SPLIT = 4;
 const BLK = 4;
 pub const MAX_ROWS = 16;
+pub const ASYM_MAX_ROWS = 65;
 
 // K/V are the KV cache's views [1, HKV, L, D]: indexed through their strides,
 // never copied. The window's rows sit at cache rows P .. P + W - 1 (P = L - W);
 // row w is at position P + depth[w] and its keys past P are the window rows
 // path[w][0 .. depth[w]] (a chain: depth w, path 0..w; a tree: its ancestors).
 pub const PARTIAL = kernelSource("kernels/attention/row_attn_partial.metal");
+pub const ASYM_PARTIAL = kernelSource("kernels/attention/row_attn_asym_partial.metal");
 
 pub const MERGE = kernelSource("kernels/attention/row_attn_merge.metal");
 
 var partial_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var asym_partial_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var merge_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn kernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, row_contig: bool) !mlx.mlx_fast_metal_kernel {
@@ -125,6 +128,111 @@ pub fn sdpa(out: *mlx.mlx_array, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mcfg, 32, h, w));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mcfg, 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mcfg, "D", d));
+    var pm = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pm);
+    var pl = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pl);
+    var po = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(po);
+    try mlx.check(mlx.mlx_vector_array_get(&pm, parts, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&pl, parts, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&po, parts, 2));
+    const mins = [_]mlx.mlx_array{ pm, pl, po, dims };
+    const mvec = mlx.mlx_vector_array_new_data(&mins, mins.len);
+    defer _ = mlx.mlx_vector_array_free(mvec);
+    var res = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(res);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&res, mk, mvec, mcfg, s));
+    try mlx.check(mlx.mlx_vector_array_get(out, res, 0));
+    return true;
+}
+
+/// Whether `sdpaAsym` serves this attention: bf16 q/k/v, DK and DV multiples of 32 (symmetric or asymmetric MLA),
+/// whole kv-head groups in one threadgroup, 1..ASYM_MAX_ROWS query rows.
+pub fn fitsAsym(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array) bool {
+    for ([_]mlx.mlx_array{ q, k, v }) |a| if (mlx.mlx_array_dtype(a) != .bfloat16) return false;
+    const qs = mlx.getShape(q);
+    const ks = mlx.getShape(k);
+    const vs = mlx.getShape(v);
+    if (qs.len != 4 or ks.len != 4 or vs.len != 4 or qs[0] != 1 or ks[0] != 1 or vs[0] != 1) return false;
+    if (@rem(qs[3], 32) != 0 or ks[3] != qs[3] or @rem(vs[3], 32) != 0) return false;
+    if (ks[1] != vs[1] or ks[2] != vs[2] or @rem(qs[1], ks[1]) != 0) return false;
+    const g = @divExact(qs[1], ks[1]);
+    return g * SPLIT * 32 <= 1024 and qs[2] >= 1 and qs[2] <= ASYM_MAX_ROWS and ks[2] >= qs[2];
+}
+
+/// Asymmetric (e.g. MLA DK=192, DV=128) or wide-tree (W <= 65) `sdpa` over `k [1, HKV, L, DK]` and `v [1, HKV, L, DV]`.
+pub fn sdpaAsym(out: *mlx.mlx_array, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, scale: f32, tree: ?Tree, s: mlx.mlx_stream) !bool {
+    if (!mlx.streamIsGpu(s) or !fitsAsym(q, k, v)) return false;
+    const qs = mlx.getShape(q);
+    const ks = mlx.getShape(k);
+    const vs = mlx.getShape(v);
+    const h = qs[1];
+    const w = qs[2];
+    const dk = qs[3];
+    const dv = vs[3];
+    const hkv = ks[1];
+    const g = @divExact(h, hkv);
+    const p = ks[2] - w;
+    const nch = @divTrunc(ks[2] + CK - 1, CK);
+
+    const pk = try kernel(&asym_partial_kernel, "msv_row_attn_asym_partial", &.{ "Q", "K", "V", "depth", "path", "scale", "dims" }, &.{ "PM", "PL", "PO" }, ASYM_PARTIAL, false);
+    const mk = try kernel(&merge_kernel, "msv_row_attn_merge", &.{ "PM", "PL", "PO", "dims" }, &.{"OUT"}, MERGE, true);
+
+    var chain: [ASYM_MAX_ROWS * ASYM_MAX_ROWS]i32 = undefined;
+    var chain_depth: [ASYM_MAX_ROWS]i32 = undefined;
+    const t = tree orelse blk: {
+        const wu: usize = @intCast(w);
+        for (0..wu) |r| {
+            chain_depth[r] = @intCast(r);
+            for (0..wu) |i| chain[r * wu + i] = @intCast(i);
+        }
+        break :blk Tree{
+            .depth = mlx.mlx_array_new_data(&chain_depth, &[_]c_int{w}, 1, .int32),
+            .path = mlx.mlx_array_new_data(&chain, &[_]c_int{ w, w }, 2, .int32),
+            .max_depth = w - 1,
+        };
+    };
+    defer if (tree == null) {
+        _ = mlx.mlx_array_free(t.depth);
+        _ = mlx.mlx_array_free(t.path);
+    };
+    const dims_v = [_]i32{ p, w, nch, t.max_depth + 1 };
+    const dims = mlx.mlx_array_new_data(&dims_v, &[_]c_int{4}, 1, .int32);
+    defer _ = mlx.mlx_array_free(dims);
+    const scale_arr = mlx.mlx_array_new_data(&scale, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(scale_arr);
+    var qc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qc);
+    try mlx.check(mlx.mlx_contiguous(&qc, q, false, s));
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const slots = h * w * nch;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{slots}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{slots}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ slots, dv }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * g * SPLIT, nch, hkv * w));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * g * SPLIT, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DK", dk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DV", dv));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", g));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CK", CK));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SPLIT", SPLIT));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BLK", BLK));
+    const ins = [_]mlx.mlx_array{ qc, k, v, t.depth, t.path, scale_arr, dims };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&parts, pk, in_vec, cfg, s));
+
+    const mcfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(mcfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mcfg, &[_]c_int{ 1, h, w, dv }, 4, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mcfg, 32, h, w));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mcfg, 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mcfg, "D", dv));
     var pm = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(pm);
     var pl = mlx.mlx_array_new();
@@ -301,6 +409,80 @@ test "row_attn: a tree node equals the one-row step over its own path's keys" {
         var one = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(one);
         try testing.expect(try sdpa(&one, qr, kr, vr, 1.0 / 16.0, null, s));
+        const want = try slice4(all, 2, ri, ri + 1, s);
+        defer _ = mlx.mlx_array_free(want);
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, one, want, false, s));
+        var same = false;
+        try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+        try testing.expect(same);
+    }
+}
+
+test "row_attn: asymmetric MLA tree (DK=192, DV=128, W=33) equals the one-row step over each node's path" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const H: c_int = 32;
+    const HKV: c_int = 32;
+    const DK: c_int = 192;
+    const DV: c_int = 128;
+    const P: c_int = 150;
+    const W: c_int = 33;
+    var parents: [W]i32 = undefined;
+    parents[0] = -1;
+    for (1..W) |i| parents[i] = if (i <= 10) @intCast(i - 1) else @intCast((i - 11) % 10);
+    var depth: [W]i32 = undefined;
+    var maxd: c_int = 0;
+    for (0..W) |r| {
+        depth[r] = if (parents[r] < 0) 0 else depth[@intCast(parents[r])] + 1;
+        maxd = @max(maxd, depth[r] + 1);
+    }
+    var path: [W * 16]i32 = @splat(0);
+    for (0..W) |r| {
+        var cur: i32 = @intCast(r);
+        var d = depth[r];
+        while (cur >= 0) : (d -= 1) {
+            path[r * @as(usize, @intCast(maxd)) + @as(usize, @intCast(d))] = cur;
+            cur = parents[@intCast(cur)];
+        }
+    }
+    const q = try randBf16(&.{ 1, H, W, DK }, 21, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try randBf16(&.{ 1, HKV, P + W, DK }, 22, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try randBf16(&.{ 1, HKV, P + W, DV }, 23, s);
+    defer _ = mlx.mlx_array_free(v);
+    const tree = Tree{
+        .depth = mlx.mlx_array_new_data(&depth, &[_]c_int{W}, 1, .int32),
+        .path = mlx.mlx_array_new_data(&path, &[_]c_int{ W, maxd }, 2, .int32),
+        .max_depth = maxd - 1,
+    };
+    defer _ = mlx.mlx_array_free(tree.depth);
+    defer _ = mlx.mlx_array_free(tree.path);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(DK)));
+    var all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(all);
+    try testing.expect(try sdpaAsym(&all, q, k, v, scale, tree, s));
+    for ([_]usize{ 0, 1, 5, 10, 11, 20, 32 }) |r| {
+        const du: usize = @intCast(depth[r]);
+        var idx: [P + 16]i32 = undefined;
+        for (0..P) |i| idx[i] = @intCast(i);
+        for (0..du + 1) |i| idx[P + i] = P + path[r * @as(usize, @intCast(maxd)) + i];
+        const ia = mlx.mlx_array_new_data(&idx, &[_]c_int{@intCast(P + du + 1)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(ia);
+        var kr = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(kr);
+        try mlx.check(mlx.mlx_take_axis(&kr, k, ia, 2, s));
+        var vr = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(vr);
+        try mlx.check(mlx.mlx_take_axis(&vr, v, ia, 2, s));
+        const ri: c_int = @intCast(r);
+        const qr = try slice4(q, 2, ri, ri + 1, s);
+        defer _ = mlx.mlx_array_free(qr);
+        var one = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(one);
+        try testing.expect(try sdpaAsym(&one, qr, kr, vr, scale, null, s));
         const want = try slice4(all, 2, ri, ri + 1, s);
         defer _ = mlx.mlx_array_free(want);
         var eq = mlx.mlx_array_new();

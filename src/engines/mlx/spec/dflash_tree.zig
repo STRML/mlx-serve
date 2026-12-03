@@ -1,5 +1,6 @@
 //! DFlash draft-tree rounds.
 const std = @import("std");
+const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const keyed_sample = @import("../sampling/keyed_sample.zig");
 const transformer_mod = @import("../transformer.zig");
@@ -19,8 +20,12 @@ var dflash_copy_logged = false;
 /// A verify forward goes to the GPU every this many layers while the rest
 /// of its graph is built (27B tree rounds: 52.8 -> 50.3 ms).
 pub const VERIFY_PIPELINE_LAYERS: u32 = 4;
-/// Rows of a draft-tree verify: the pending token and up to 15 nodes.
+/// Rows of a dense row-exact draft-tree verify: the pending token and up to 15 nodes.
 pub const DFLASH_TREE_W = 16;
+/// Maximum rows of a wide UBTree verify (root + up to 64 draft nodes).
+pub const DFLASH_TREE_MAX_W = 65;
+/// Default draft nodes for wide UBTree MoE verification (32 non-root nodes + 1 root = 33 rows).
+pub const UBTREE_WIDE_DEFAULT_NODES: usize = 32;
 /// Context tokens that must back a copied continuation (TensorFold's
 /// "confident" bar: shorter backing lost more rounds than it won at 4k-16k).
 pub const DFLASH_COPY_MATCH = 24;
@@ -50,6 +55,18 @@ pub fn dflashTreeNodes(m: u32) usize {
     return if (transformer_mod.naxAvailable()) DFLASH_TREE_W - 1 else @min(m, DFLASH_TREE_W - 1);
 }
 
+/// Draft-node budget for a round: dense `rowExactArch` trunks stay within `DFLASH_TREE_W - 1` (15),
+/// while wide-tree MoE plugins (e.g. KDA `bailing_hybrid`) with a UBTree sidecar can verify up to
+/// `min(ub.tree_budget, DFLASH_TREE_MAX_W - 1)` nodes (default `UBTREE_WIDE_DEFAULT_NODES`, overridable via `MLX_SERVE_UBTREE_BUDGET`).
+pub fn dflashTreeNodesFor(xfm: *const transformer_mod.Transformer, model: *const DflashModel, m: u32) usize {
+    const base = dflashTreeNodes(m);
+    const ub = model.config.ubtree orelse return base;
+    if (xfm.config.rowExactArch()) return @min(base, ub.tree_budget);
+    const cap: usize = @min(@as(usize, ub.tree_budget), DFLASH_TREE_MAX_W - 1);
+    const req = env.int(.MLX_SERVE_UBTREE_BUDGET, usize, UBTREE_WIDE_DEFAULT_NODES);
+    return @max(@as(usize, 1), @min(req, cap));
+}
+
 pub fn dflashTreeRound(
     self: *Generator,
     allocator: std.mem.Allocator,
@@ -66,10 +83,10 @@ pub fn dflashTreeRound(
 ) !DrafterStepResult {
     const xfm = self.xfm;
     const s = xfm.s;
-    const MAX_W = DFLASH_TREE_W;
+    const MAX_W = DFLASH_TREE_MAX_W;
     const tracing = dflashTraceEnabled();
     var ph = io_util.Stopwatch.init(self.timer.io);
-    const max_nodes = dflashTreeNodes(m);
+    const max_nodes = dflashTreeNodesFor(xfm, model, m);
     if (!dflash_tree_logged) {
         dflash_tree_logged = true;
         log.info("[dflash] draft trees engaged: up to {d} nodes a round\n", .{max_nodes});

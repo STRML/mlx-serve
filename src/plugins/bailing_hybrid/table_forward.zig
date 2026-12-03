@@ -7,9 +7,15 @@ const mlx = @import("../../mlx/ffi.zig");
 const slots_mod = @import("../../sdk/bases/kda_hybrid/slots.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
 const glm_moe = @import("../../sdk/bases/kda_hybrid/moe.zig");
+const row_attn = @import("../../sdk/blocks/attention/row_attn.zig");
 const mla = @import("mla.zig");
 
 const Array = mlx.mlx_array;
+
+pub const Tree = struct {
+    table: Array,
+    attn: row_attn.Tree,
+};
 
 pub const Step = struct {
     slots: slots_mod.Slots,
@@ -17,6 +23,8 @@ pub const Step = struct {
     capture_ids: []const u32 = &.{},
     capture_out: []Array = &.{},
     eval_every: u32 = 0,
+    tree: ?Tree = null,
+    pipeline_every: u32 = 0,
 };
 
 /// The final-normed hidden `[1, S, H]`; the head is the caller's.
@@ -42,8 +50,8 @@ pub fn hidden(m: *trunk.Model, st: *const Step, token_ids: Array) !Array {
         defer _ = mlx.mlx_array_free(normed);
 
         const attn_out = switch (lw.mixer) {
-            .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, li, batch, seq_len, is_prefill, st.capture),
-            .mla => |*w| try mla.mlaAttn(m, st.slots, normed, w, li, offset, batch, seq_len, is_prefill),
+            .kda => |*la| try slots_mod.kdaTree(m, st.slots, 0, normed, la, li, batch, seq_len, is_prefill, st.capture, if (st.tree) |t| t.table else null),
+            .mla => |*w| try mla.mlaAttn(m, st.slots, normed, w, li, offset, batch, seq_len, is_prefill, if (st.tree) |t| t.attn else null),
             .dsa => return error.LingLayerIsDsa,
         };
         defer _ = mlx.mlx_array_free(attn_out);
@@ -89,6 +97,11 @@ pub fn hidden(m: *trunk.Model, st: *const Step, token_ids: Array) !Array {
         };
         if (is_prefill and st.eval_every > 0 and ((layer_idx + 1) % st.eval_every == 0 or last)) {
             try st.slots.evalWith(h, li + 1);
+        } else if (st.pipeline_every > 0 and !last and (layer_idx + 1) % st.pipeline_every == 0) {
+            const pv = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(pv);
+            _ = mlx.mlx_vector_array_append_value(pv, h);
+            try mlx.check(mlx.mlx_async_eval(pv));
         }
     }
     if (carried_normed) |c| {

@@ -4,6 +4,7 @@
 const qwen4_mod = @import("../../../plugins/qwen4_exp/qwen4_exp.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
+const kda_tree = @import("../../../sdk/blocks/kda/tree.zig");
 const materializedOwnedCopy = @import("../../../mlx/array.zig").materializedOwnedCopy;
 const plePrevAfterAccept = @import("../../../plugins/qwen4_exp/ple.zig").plePrevAfterAccept;
 const qsaHistoryRows = @import("../../../plugins/qwen4_exp/qsa/checkpoint.zig").qsaHistoryRows;
@@ -349,6 +350,15 @@ pub fn splitSpecCaptures(s: mlx.mlx_stream, m: *const SSMCacheEntry, e: *SSMCach
 pub fn ssmCommitTreePath(entry: *SSMCacheEntry, path: []const i32, conv_rows: [3]i32, s: mlx.mlx_stream) !void {
     if (entry.spec_prework.k.ctx != null) {
         const sh = mlx.getShape(entry.spec_state_in); // [B, Hv, Dv, Dk]
+        const gb_w = mlx.getShape(entry.spec_prework.gb)[2];
+        if (gb_w > 2) {
+            const c = (try kda_tree.replay(sh[1], sh[3], sh[2], entry.spec_state_in, entry.spec_prework.k, entry.spec_prework.v, entry.spec_prework.gb, path, entry.spec_conv_input, conv_rows, s)) orelse return error.SpecTreeUnsupported;
+            _ = mlx.mlx_array_free(entry.ssm_state);
+            entry.ssm_state = c.ssm_state;
+            _ = mlx.mlx_array_free(entry.conv_state);
+            entry.conv_state = c.conv_state;
+            return;
+        }
         const g = gdn_decode.Geometry{ .hk = mlx.getShape(entry.spec_prework.k)[1], .hv = sh[1], .dk = sh[3], .dv = sh[2] };
         const c = (try gdn_decode.replay(g, entry.spec_state_in, entry.spec_prework, path, entry.spec_conv_input, conv_rows, s)) orelse return error.SpecTreeUnsupported;
         _ = mlx.mlx_array_free(entry.ssm_state);

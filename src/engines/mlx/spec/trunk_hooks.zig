@@ -79,11 +79,13 @@ pub fn tileLaneWeights(self: *Transformer) !u64 {
 }
 
 /// Verify rows can form a draft tree: every per-row piece of this forward
-/// follows a row's ancestors (row-exact kernels, the GDN fold).
+/// follows a row's ancestors (row-exact kernels for `rowExactArch`, or a
+/// plugin declaring `Caps.spec_tree` with a bound drafter).
 pub fn specTreeSupported(self: *const Transformer) bool {
-    // The tree verify's GDN kernels are Metal-only; elsewhere a tree round fails, so draft chains.
+    // The tree verify's GDN/KDA kernels are Metal-only; elsewhere a tree round fails, so draft chains.
+    const exact_ok = if (self.config.rowExactArch()) self.config.rowExactDecode() else self.config.dflash_bound;
     const forward = if (self.config.plugin) |pb| self.plugin != null and pb.parsed.caps.spec_tree else self.moe_layers != null;
-    return self.config.rowExactDecode() and forward and self.rht == null and gdnDecodeRecurEnabled() and mlx.metalKernelsAvailable();
+    return exact_ok and forward and self.rht == null and gdnDecodeRecurEnabled() and mlx.metalKernelsAvailable();
 }
 
 /// The quantized head's first `rows` vocab rows only (a draft vocabulary).

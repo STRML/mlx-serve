@@ -743,10 +743,8 @@ const Loader = struct {
             .dt_bias = try l.keep(dt_bias),
             .norm_w = try l.tensor(try std.fmt.bufPrint(&nb, "{s}.o_norm.weight", .{base})),
         };
-        if (glm) {
-            w.a_log_h = try l.own(try astypeEval(a_log_raw, .float32, l.s));
-            w.dt_f32 = try l.own(try astypeEval(dt_bias, .float32, l.s));
-        }
+        w.a_log_h = try l.own(try astypeEval(a_log_raw, .float32, l.s));
+        w.dt_f32 = try l.own(try astypeEval(dt_bias, .float32, l.s));
         for ([_]*Triple{ &qkv, &qkv_parts[0], &qkv_parts[1], &qkv_parts[2], &z, &a, &b, &o, &a2, &z2 }) |t| try l.transposed(t);
         // Decode reads q|k|v and the first gate stages as one row-joined matmul; the parts become views of it.
         if (glm and qkv.s.ctx != null) {

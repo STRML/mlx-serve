@@ -12,6 +12,7 @@ const log = @import("../../util/log.zig");
 const compiled = @import("../blocks/compiled.zig");
 const conv1d = @import("../blocks/conv1d.zig");
 const kda_recurrence = @import("../../blocks/kda/recurrence.zig");
+const kda_tree = @import("../../blocks/kda/tree.zig");
 const kdaGateChain = @import("../../blocks/kda/gate.zig").kdaGateChain;
 const gate_mod = @import("../../blocks/gdn/gate.zig");
 const gdn_decode = @import("../../blocks/gdn/decode.zig");
@@ -30,15 +31,21 @@ pub const Entry = struct {
     ssm_state: Array = .{},
     spec_conv_input: Array = .{},
     spec_state_seq: Array = .{},
+    spec_state_in: Array = .{},
+    spec_prework_k: Array = .{},
+    spec_prework_v: Array = .{},
+    spec_prework_gb: Array = .{},
     initialized: bool = false,
 
     pub fn deinit(e: *Entry) void {
-        inline for (.{ e.conv_state, e.ssm_state, e.spec_conv_input, e.spec_state_seq }) |a| if (a.ctx != null) {
+        inline for (.{ e.conv_state, e.ssm_state, e.spec_conv_input, e.spec_state_seq, e.spec_state_in, e.spec_prework_k, e.spec_prework_v, e.spec_prework_gb }) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };
         e.* = .{};
     }
 };
+
+var kda_tree_logged = false;
 
 /// A low-rank gate's second stage as the fused KDA step reads it (a dense one at the pack's declared params).
 pub fn low(m: *const Model, l: *const trunk.Linear) kda_recurrence.Low {
@@ -80,9 +87,14 @@ fn softplusGate(m: *const Model, A_log: Array, a: Array, dt_bias: Array) !Array 
 
 /// The layer over `x` `[B, S, hidden]` on `e`; `capture` keeps every row's state for rollback (a verify).
 pub fn forward(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool) !Array {
-    if (m.serial_rows and capture and batch == 1 and !la.in.built() and e.initialized and e.conv_state.ctx != null and e.ssm_state.ctx != null)
+    return forwardTree(m, x, la, e, batch, seq_len, is_prefill, capture, null);
+}
+
+/// `forward` with an optional draft-tree parent table (`[6 * seq_len]` int32).
+pub fn forwardTree(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, tree_table: ?Array) !Array {
+    if (tree_table == null and m.serial_rows and capture and batch == 1 and !la.in.built() and e.initialized and e.conv_state.ctx != null and e.ssm_state.ctx != null)
         return serialRows(m, x, la, e, seq_len);
-    return forwardWith(m, x, la, e, batch, seq_len, is_prefill, capture, null);
+    return forwardWith(m, x, la, e, batch, seq_len, is_prefill, capture, null, tree_table);
 }
 
 /// A model plugin's own stages of a KDA layer's forward (`trunk.KdaConsts.stages`, set after load). Each runs where its
@@ -179,7 +191,7 @@ fn serialRows(m: *Model, x: Array, la: *const Kda, e: *Entry, seq_len: c_int) !A
         var row: [4]Array = @splat(.{ .ctx = null });
         defer for (row) |t| free(t);
         for (&row, all) |*o, t| o.* = try rowOf(t, r, s);
-        const y = try forwardWith(m, x, la, e, 1, 1, false, false, .{ .qkv = row[0], .z = row[1], .a = row[2], .b = row[3] });
+        const y = try forwardWith(m, x, la, e, 1, 1, false, false, .{ .qkv = row[0], .z = row[1], .a = row[2], .b = row[3] }, null);
         defer _ = mlx.mlx_array_free(y);
         _ = mlx.mlx_vector_array_append_value(ys, y);
         _ = mlx.mlx_vector_array_append_value(states, e.ssm_state);
@@ -220,7 +232,7 @@ fn outProj(m: *Model, la: *const Kda, y: Array, given: bool) !Array {
 }
 
 /// `forward`'s body; `given`: a row's projections, its out projection left to the caller.
-fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre) !Array {
+fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq_len: c_int, is_prefill: bool, capture: bool, given: ?Pre, tree_table: ?Array) !Array {
     const s = m.s;
     const c = m.c;
     const num_k_heads: c_int = @intCast(c.linear_num_key_heads);
@@ -270,7 +282,7 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
     }
     // KDA decode: one dispatch per layer over the row-joined projection; a verify steps row by row, keeping each
     // row's state (`spec_state_seq`, `spec_conv_input`: the layout rollback reads).
-    if (in_all.ctx != null and batch == 1 and seq_len <= kda_recurrence.MAX_WINDOW and la.a_log_h.ctx != null and
+    if (tree_table == null and in_all.ctx != null and batch == 1 and seq_len <= kda_recurrence.MAX_WINDOW and la.a_log_h.ctx != null and
         e.initialized and e.ssm_state.ctx != null and e.conv_state.ctx != null)
     step: {
         const w = la.in.widths;
@@ -314,6 +326,80 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         free(in_all);
         in_all = .{ .ctx = null };
     }
+    if (tree_table) |table| {
+        if (batch != 1 or num_k_heads != num_v_heads or kernel != 4 or la.a_log_h.ctx == null or la.dt_f32.ctx == null)
+            return error.SpecTreeUnsupported;
+        if (!e.initialized or e.conv_state.ctx == null) {
+            free(e.conv_state);
+            e.conv_state = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&e.conv_state, &[_]c_int{ 1, 3, conv_dim }, 3, mlx.mlx_array_dtype(qkv), s));
+            e.initialized = true;
+        }
+        if (e.ssm_state.ctx == null) {
+            e.ssm_state = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&e.ssm_state, &[_]c_int{ 1, num_v_heads, dv, dk }, 4, m.ssmStateDtype(), s));
+        }
+        const inv: f32 = 1.0 / @as(f32, @floatFromInt(c.linear_key_head_dim));
+        const joined: ?kda_tree.Joined = if (in_all.ctx != null) blk: {
+            const w = la.in.widths;
+            break :blk .{ .all = in_all, .a_off = w[0] + w[1], .b_off = w[0] + w[1] + w[2] };
+        } else null;
+        const r = (try kda_tree.recurTree(num_v_heads, dk, dv, seq_len, .{
+            .qkv = qkv,
+            .a = a_proj,
+            .b = b_proj,
+            .conv_state = e.conv_state,
+            .ssm_state = e.ssm_state,
+            .conv_w = la.conv_w,
+            .a_log_h = la.a_log_h,
+            .dt_f32 = la.dt_f32,
+            .q_scale = inv,
+            .k_scale = @sqrt(inv),
+            .qk_eps = qkNormEps(m),
+            .lower_bound = c.kda_gate_lower_bound,
+        }, joined, table, s)) orelse return error.SpecTreeUnsupported;
+        defer _ = mlx.mlx_array_free(r.y);
+        free(e.spec_state_seq);
+        e.spec_state_seq = .{ .ctx = null };
+        free(e.spec_state_in);
+        e.spec_state_in = ref(e.ssm_state);
+        free(e.spec_conv_input);
+        e.spec_conv_input = r.conv_input;
+        free(e.spec_prework_k);
+        e.spec_prework_k = r.prework.k;
+        free(e.spec_prework_v);
+        e.spec_prework_v = r.prework.v;
+        free(e.spec_prework_gb);
+        e.spec_prework_gb = r.prework.gb;
+        if (!kda_tree_logged) {
+            kda_tree_logged = true;
+            log.info("[kda] verify tree engaged: S={d} H={d} bounded={}\n", .{ seq_len, num_v_heads, bounded });
+        }
+        if (m.kda.eps.ctx == null) m.kda.eps = mlx.mlx_array_new_float(c.rms_norm_eps);
+        const z_off: c_int = if (in_all.ctx != null) la.in.widths[0] else 0;
+        const z_src = if (in_all.ctx != null) in_all else z_proj;
+        const z_stride: c_int = if (in_all.ctx != null) mlx.getShape(in_all)[2] else value_dim;
+        if (try decode_fused.gdnNormGatePrompt(s, r.y, z_src, z_off, z_stride, la.norm_w, m.kda.eps, false, num_v_heads, dv, seq_len)) |flat|
+            return outProj(m, la, flat, given != null);
+        var z_heads = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_heads);
+        try mlx.check(mlx.mlx_reshape(&z_heads, z_proj, &[_]c_int{ 1, seq_len, num_v_heads, dv }, 4, s));
+        const y_normed = try m.rmsNorm(r.y, la.norm_w);
+        defer _ = mlx.mlx_array_free(y_normed);
+        var gate = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gate);
+        try mlx.check(mlx.mlx_sigmoid(&gate, z_heads, s));
+        var gated = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gated);
+        try mlx.check(mlx.mlx_multiply(&gated, y_normed, gate, s));
+        var out_flat = mlx.mlx_array_new();
+        mlx.check(mlx.mlx_reshape(&out_flat, gated, &[_]c_int{ 1, seq_len, value_dim }, 3, s)) catch |err| {
+            _ = mlx.mlx_array_free(out_flat);
+            return err;
+        };
+        return outProj(m, la, out_flat, given != null);
+    }
+
     if (m.kda.q_scale.ctx == null) {
         const inv: f32 = 1.0 / @as(f32, @floatFromInt(c.linear_key_head_dim));
         m.kda.q_scale = try scalarOf(inv, mlx.mlx_array_dtype(qkv), s);

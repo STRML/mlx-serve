@@ -164,6 +164,21 @@ fn one(comptime fwd: type, m: *Model, ops: *const abi.CacheOps, f: *const abi.Fo
         st.media = .{ .ctx = f.media.ctx };
         st.media_offset = f.media_offset;
     }
+    if (@hasField(fwd.Step, "tree")) {
+        if (f.tree.table.ctx != null) {
+            st.tree = .{
+                .table = .{ .ctx = f.tree.table.ctx },
+                .attn = .{
+                    .depth = .{ .ctx = f.tree.depth.ctx },
+                    .path = .{ .ctx = f.tree.path.ctx },
+                    .max_depth = f.tree.max_depth,
+                },
+            };
+        }
+    }
+    if (@hasField(fwd.Step, "pipeline_every")) {
+        st.pipeline_every = f.pipeline_every;
+    }
     try finish(m, f, try fwd.hidden(m, &st, ids), out);
     for (caps[0..n_cap], 0..) |c, i| {
         var r = mlx.mlx_array_new();

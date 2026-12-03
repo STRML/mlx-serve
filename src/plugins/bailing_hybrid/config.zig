@@ -119,7 +119,8 @@ fn limitList(cfg: std.json.ObjectMap, key: []const u8, out: *[128]u8) ParseError
 
 /// Ling 3.0's `Parsed` facts beside the shell.
 fn lingFacts(c: *const Config, p: *abi.Parsed) void {
-    p.caps = .{ .moe = c.num_experts > 0, .dflash_capture = true, .experts_stream = c.num_experts > 0 };
+    const spec_tree = !c.streamed_bank and c.linear_conv_kernel_dim == 4 and c.linear_key_head_dim == 128 and c.linear_value_head_dim == 128;
+    p.caps = .{ .moe = c.num_experts > 0, .dflash_capture = true, .spec_tree = spec_tree, .experts_stream = c.num_experts > 0 };
     if (c.streamed_bank) {
         family.bankFacts(p);
         // The outside plugin's head computes a prompt row as the whole prompt's call does

@@ -104,6 +104,7 @@ test {
     _ = @import("sdk/blocks/conv/gated_conv_step.zig");
     _ = @import("sdk/blocks/attention/nax_attention.zig");
     _ = @import("sdk/blocks/kda/recurrence.zig");
+    _ = @import("sdk/blocks/kda/tree.zig");
     _ = @import("sdk/blocks/gdn/decode.zig");
     _ = @import("sdk/blocks/attention/row_attn.zig");
     _ = @import("sdk/blocks/qmm/qmv_nax2.zig");

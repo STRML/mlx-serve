@@ -5,6 +5,7 @@
 const mlx = @import("../../mlx/ffi.zig");
 const Slots = @import("../../sdk/bases/kda_hybrid/slots.zig").Slots;
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
+const row_attn = @import("../../sdk/blocks/attention/row_attn.zig");
 const rowByRowSdpa = @import("../../sdk/blocks/attention/sdpa.zig").rowByRowSdpa;
 
 pub fn mlaAttn(
@@ -17,6 +18,7 @@ pub fn mlaAttn(
     batch: c_int,
     seq_len: c_int,
     is_prefill: bool,
+    tree: ?row_attn.Tree,
 ) !mlx.mlx_array {
     const cfg = self.c;
     const h_count: c_int = @intCast(cfg.num_attention_heads);
@@ -97,14 +99,39 @@ pub fn mlaAttn(
         try mlx.check(mlx.mlx_transpose_axes(&k_pe_t, k_pe_h, &perm, 4, self.s));
     }
 
-    // RoPE over the whole rope slice, adjacent-pair rotation.
+    // RoPE over the whole rope slice, adjacent-pair rotation. In tree verify, each node rotates at offset + depth[r].
     const traditional = cfg.rope_interleaved_pairs;
     var q_rot = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q_rot);
     var k_rot = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(k_rot);
-    try mlx.check(mlx.mlx_fast_rope(&q_rot, q_rot_raw, rope_d, traditional, mlx.mlx_optional_float.some(cfg.rope_theta), 1.0, offset, .{ .ctx = null }, self.s));
-    try mlx.check(mlx.mlx_fast_rope(&k_rot, k_pe_t, rope_d, traditional, mlx.mlx_optional_float.some(cfg.rope_theta), 1.0, offset, .{ .ctx = null }, self.s));
+    if (tree) |t| {
+        if (batch != 1) return error.SpecTreeUnsupported;
+        const off_s = mlx.mlx_array_new_int(offset);
+        defer _ = mlx.mlx_array_free(off_s);
+        var offsets = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(offsets);
+        try mlx.check(mlx.mlx_add(&offsets, t.depth, off_s, self.s));
+        const p2103 = [_]c_int{ 2, 1, 0, 3 };
+        var q_by_row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_by_row);
+        try mlx.check(mlx.mlx_transpose_axes(&q_by_row, q_rot_raw, &p2103, 4, self.s));
+        var q_rot_row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_rot_row);
+        try mlx.check(mlx.mlx_fast_rope_dynamic(&q_rot_row, q_by_row, rope_d, traditional, mlx.mlx_optional_float.some(cfg.rope_theta), 1.0, offsets, .{ .ctx = null }, self.s));
+        try mlx.check(mlx.mlx_transpose_axes(&q_rot, q_rot_row, &p2103, 4, self.s));
+
+        var k_by_row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_by_row);
+        try mlx.check(mlx.mlx_reshape(&k_by_row, k_pe_t, &[_]c_int{ seq_len, 1, 1, rope_d }, 4, self.s));
+        var k_rot_row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_rot_row);
+        try mlx.check(mlx.mlx_fast_rope_dynamic(&k_rot_row, k_by_row, rope_d, traditional, mlx.mlx_optional_float.some(cfg.rope_theta), 1.0, offsets, .{ .ctx = null }, self.s));
+        try mlx.check(mlx.mlx_reshape(&k_rot, k_rot_row, &[_]c_int{ 1, 1, seq_len, rope_d }, 4, self.s));
+    } else {
+        try mlx.check(mlx.mlx_fast_rope(&q_rot, q_rot_raw, rope_d, traditional, mlx.mlx_optional_float.some(cfg.rope_theta), 1.0, offset, .{ .ctx = null }, self.s));
+        try mlx.check(mlx.mlx_fast_rope(&k_rot, k_pe_t, rope_d, traditional, mlx.mlx_optional_float.some(cfg.rope_theta), 1.0, offset, .{ .ctx = null }, self.s));
+    }
 
     // The rope key is MQA — one head, replicated so the cached K is a
     // plain [B,H,S,qk_dim] tensor the standard cache path can carry.
@@ -147,8 +174,11 @@ pub fn mlaAttn(
     defer _ = mlx.mlx_array_free(none_mask);
     const sel_mode: [*:0]const u8 = if (is_prefill) "causal" else "";
     // Serial rows: each query row the one-row call a decode step makes over the keys up to it (the vector kernel
-    // splits a row's sum by the call's query rows).
-    if (self.serial_rows and seq_len > 1)
+    // splits a row's sum by the call's query rows). Draft trees attend over committed keys plus each node's ancestors.
+    if (tree) |t| {
+        if (!try row_attn.sdpaAsym(&attn_out, queries, kv_view.k, kv_view.v, attn_scale, t, self.s))
+            return error.SpecTreeUnsupported;
+    } else if (self.serial_rows and seq_len > 1)
         try rowByRowSdpa(&attn_out, queries, kv_view.k, kv_view.v, attn_scale, seq_len, self.s)
     else
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, queries, kv_view.k, kv_view.v, attn_scale, sel_mode, none_mask, .{ .ctx = null }, false, self.s));
