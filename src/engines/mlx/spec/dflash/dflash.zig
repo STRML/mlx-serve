@@ -2254,18 +2254,64 @@ pub const Lattice = struct {
 // pick the higher id (drafts only).
 // 256 threads: M1/M2 cap threadgroups below 1024 for kernels this heavy.
 const TOPK_SOURCE = kernelSource("kernels/spec/dflash_topk.metal");
+const TOPK_BF16_SOURCE = kernelSource("kernels/spec/dflash_topk_bf16.metal");
 var topk_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var topk_bf16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const TopKKey = struct { m: c_int, v: c_int, k: c_int, dt: mlx.mlx_dtype };
 var topk_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var topk_key: ?TopKKey = null;
+var topk_bf16_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
+var topk_bf16_key: ?TopKKey = null;
 
 /// Each row's top `k` of `logits` [1, M, V]: ids [1, M, k] int32 and values
-/// [1, M, k] f32, largest first. Null off the GPU or past 32 per row.
+/// [1, M, k] f32, largest first. Uses exact 2-pass bf16 radix histogram for 32 < k <= 64 (UBTree).
 pub fn topKRows(logits: mlx.mlx_array, k: usize, s: mlx.mlx_stream) !?[2]mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or k == 0 or k > 32) return null;
+    if (!mlx.streamIsGpu(s) or k == 0 or k > 64) return null;
     const sh = mlx.getShape(logits);
     const dt = mlx.mlx_array_dtype(logits);
-    if (sh.len != 3 or sh[0] != 1 or sh[2] < 256 * @as(c_int, @intCast(k)) or (dt != .bfloat16 and dt != .float16 and dt != .float32)) return null;
+    if (sh.len != 3 or sh[0] != 1) return null;
+    if (k > 32) {
+        if (dt != .bfloat16 or sh[2] < @as(c_int, @intCast(k))) return null;
+        const key = TopKKey{ .m = sh[1], .v = sh[2], .k = @intCast(k), .dt = dt };
+        if (topk_bf16_kernel == null) {
+            const ins = [_][*:0]const u8{"logits"};
+            const outs = [_][*:0]const u8{ "idx", "val" };
+            const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
+            defer _ = mlx.mlx_vector_string_free(in_vec);
+            const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
+            defer _ = mlx.mlx_vector_string_free(out_vec);
+            const kern = mlx.mlx_fast_metal_kernel_new("msv_dflash_topk_bf16", in_vec, out_vec, TOPK_BF16_SOURCE, "", true, false);
+            if (kern.ctx == null) return error.MetalKernelCompileFailed;
+            topk_bf16_kernel = kern;
+        }
+        if (topk_bf16_key == null or !std.meta.eql(topk_bf16_key.?, key)) {
+            if (topk_bf16_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            topk_bf16_cfg = null;
+            const cfg = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.m, key.k }, 3, .int32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.m, key.k }, 3, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 512, key.m, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 512, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", key.v));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", key.k));
+            topk_bf16_cfg = cfg;
+            topk_bf16_key = key;
+        }
+        const ins = [_]mlx.mlx_array{logits};
+        const vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var outs = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(outs);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, topk_bf16_kernel.?, vec, topk_bf16_cfg.?, s));
+        var out: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+        errdefer for (out) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (&out, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, outs, i));
+        return out;
+    }
+    if (sh[2] < 256 * @as(c_int, @intCast(k)) or (dt != .bfloat16 and dt != .float16 and dt != .float32)) return null;
     const key = TopKKey{ .m = sh[1], .v = sh[2], .k = @intCast(k), .dt = dt };
     if (topk_kernel == null) {
         const ins = [_][*:0]const u8{"logits"};
@@ -5707,4 +5753,70 @@ test "ubtree: bind materializes deep codebooks and lattice applies depth-calibra
     var lat_no_unary = try lattice(allocator, &no_unary_sel, 4, blk_hidden, inf_logits, 5, s);
     defer lat_no_unary.deinit(allocator);
     for (lat_no_unary.unary) |u| try testing.expectEqual(@as(f32, 0.0), u);
+}
+
+test "ubtree topKRows: exact bf16 radix top-64 matches sorted reference including ties and -inf" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = testing.allocator;
+    const M: usize = 3;
+    const V: usize = 4096;
+    const K: usize = 64;
+    var raw = try alloc.alloc(f32, M * V);
+    defer alloc.free(raw);
+    var prng = std.Random.DefaultPrng.init(0xB16F);
+    const rnd = prng.random();
+    for (0..V) |i| raw[i] = rnd.floatNorm(f32) * 4.0;
+    // Row 1: heavy ties around the top-64 cutoff + -inf + NaN.
+    for (0..V) |i| raw[V + i] = if (i < 100) 2.5 else if (i % 17 == 0) -std.math.inf(f32) else if (i % 29 == 0) std.math.nan(f32) else -3.0;
+    raw[V + 500] = 9.0;
+    raw[V + 1000] = 9.0;
+    // Row 2: all identical values.
+    @memset(raw[2 * V .. 3 * V], -1.25);
+
+    const f32_arr = mlx.mlx_array_new_data(raw.ptr, &[_]c_int{ 1, M, V }, 3, .float32);
+    defer _ = mlx.mlx_array_free(f32_arr);
+    var bf_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bf_arr);
+    try mlx.check(mlx.mlx_astype(&bf_arr, f32_arr, .bfloat16, s));
+    var rt_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rt_f32);
+    try mlx.check(mlx.mlx_astype(&rt_f32, bf_arr, .float32, s));
+
+    const got = (try topKRows(bf_arr, K, s)).?;
+    defer {
+        _ = mlx.mlx_array_free(got[0]);
+        _ = mlx.mlx_array_free(got[1]);
+    }
+    try mlx.check(mlx.mlx_array_eval(got[0]));
+    try mlx.check(mlx.mlx_array_eval(got[1]));
+    try mlx.check(mlx.mlx_array_eval(rt_f32));
+    const got_ids = mlx.mlx_array_data_int32(got[0]).?;
+    const got_vals = mlx.mlx_array_data_float32(got[1]).?;
+    const truth_all = mlx.mlx_array_data_float32(rt_f32).?;
+
+    const Pair = struct { id: i32, val: f32 };
+    var pairs = try alloc.alloc(Pair, V);
+    defer alloc.free(pairs);
+    for (0..M) |r| {
+        for (0..V) |i| pairs[i] = .{ .id = @intCast(i), .val = truth_all[r * V + i] };
+        std.sort.pdq(Pair, pairs, {}, struct {
+            fn lt(_: void, a: Pair, b: Pair) bool {
+                const an = std.math.isNan(a.val);
+                const bn = std.math.isNan(b.val);
+                if (an != bn) return !an;
+                if (a.val != b.val) return a.val > b.val;
+                return a.id < b.id;
+            }
+        }.lt);
+        for (0..K) |j| {
+            const gi = got_ids[r * K + j];
+            const gv = got_vals[r * K + j];
+            try testing.expect(gi >= 0 and gi < @as(i32, @intCast(V)));
+            try testing.expectEqual(pairs[j].val, gv);
+            try testing.expectEqual(truth_all[r * V + @as(usize, @intCast(gi))], gv);
+            // Verify uniqueness within row.
+            for (0..j) |p| try testing.expect(got_ids[r * K + p] != gi);
+        }
+    }
 }

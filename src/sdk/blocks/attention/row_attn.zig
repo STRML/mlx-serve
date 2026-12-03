@@ -163,7 +163,7 @@ pub fn fitsAsym(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array) bool {
     return g * SPLIT * 32 <= 1024 and qs[2] >= 1 and qs[2] <= ASYM_MAX_ROWS and ks[2] >= qs[2];
 }
 
-/// Shared-prefix batched-W partial + merge for 2 <= W <= 16 and P >= 64 (avoids Wx prefix KV DRAM reads).
+/// Shared-prefix batched-W partial + merge for 2 <= W <= 16 and long prefixes (P >= 1024), avoiding Wx prefix KV DRAM reads.
 fn sdpaBatchedImpl(out: *mlx.mlx_array, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, scale: f32, tree: ?Tree, unmasked: bool, s: mlx.mlx_stream) !bool {
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
@@ -175,11 +175,12 @@ fn sdpaBatchedImpl(out: *mlx.mlx_array, q: mlx.mlx_array, k: mlx.mlx_array, v: m
     const hkv = ks[1];
     const g = @divExact(h, hkv);
     const p = ks[2] - w;
-    if (w < 2 or w > 16 or p < 64 or dk > 256 or dv > 256) return false;
+    if (w < 2 or w > 16 or p < 1024 or dk > 256 or dv > 256) return false;
     const sg: c_int = 4;
     const qw: c_int = @divTrunc(w + sg - 1, sg);
     const tk: c_int = 8;
-    const nch: c_int = @min(@as(c_int, 16), @max(@as(c_int, 1), @divTrunc(p + 255, 256)));
+    const max_nch: c_int = if (p >= 8192) 32 else 16;
+    const nch: c_int = @min(max_nch, @max(@as(c_int, 8), @divTrunc(p + 255, 256)));
     const chunk: c_int = @divTrunc(p + nch - 1, nch);
 
     const pk = try kernel(&asym_batched_kernel, "msv_row_attn_asym_batched", &.{ "Q", "K", "V", "depth", "path", "scale", "dims" }, &.{ "PM", "PL", "PO" }, ASYM_BATCHED, false);
@@ -599,14 +600,14 @@ test "row_attn: asymmetric MLA tree (DK=192, DV=128, W=33) equals the one-row st
     }
 }
 
-test "row_attn: shared-prefix batched MLA tree (DK=192, DV=128, P=300, W=16) and unmasked drafter match reference" {
+test "row_attn: shared-prefix batched MLA tree (DK=192, DV=128, P=1200, W=16) and unmasked drafter match reference" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const H: c_int = 32;
     const HKV: c_int = 32;
     const DK: c_int = 192;
     const DV: c_int = 128;
-    const P: c_int = 300;
+    const P: c_int = 1200;
     const W: c_int = 16;
     var parents: [W]i32 = undefined;
     parents[0] = -1;
