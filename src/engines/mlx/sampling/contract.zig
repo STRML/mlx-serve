@@ -56,7 +56,7 @@ const Sample = struct {
     }
 
     pub fn geometry(_: *const Sample, shape: Shape) ?metal.Geometry {
-        if (shape.rows < 1 or shape.rows > 64) return null;
+        if (shape.rows < 1 or shape.rows > ks.MAX_ROWS) return null;
         var g = metal.Geometry{ .grid = .{ 1024 * @as(c_int, @intCast(shape.rows)), 1, 1 }, .tg = .{ 1024, 1, 1 } };
         g.out(&.{@intCast(shape.rows)}, .uint32);
         g.int("V", shape.k);

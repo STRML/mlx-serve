@@ -6,6 +6,9 @@ const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 
+/// Most rows sampled in a single launch (covers 1 + 64 wide UBTree verify batches).
+pub const MAX_ROWS: c_int = 128;
+
 /// Most candidates a row sorts; tokens within NEAR (in logits / T) of the max are gathered directly.
 const CANDIDATES = 1024;
 const NEAR: f32 = 20.0;
@@ -61,8 +64,8 @@ pub fn sample(logits: mlx.mlx_array, p: Params, positions: []const u32, s: mlx.m
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, logits, &[_]c_int{ rows, vocab }, 2, s));
 
-    var seed_buf: [2 * 64]u32 = undefined;
-    if (rows > 64) return error.TooManyRows;
+    var seed_buf: [2 * MAX_ROWS]u32 = undefined;
+    if (rows > MAX_ROWS) return error.TooManyRows;
     for (0..@intCast(rows)) |r| {
         seed_buf[2 * r] = @truncate(p.seed);
         seed_buf[2 * r + 1] = @truncate(p.seed >> 32);
@@ -219,5 +222,35 @@ test "keyed_sample: endpoint hashes keep Gumbel noise finite" {
         defer _ = mlx.mlx_array_free(tok);
         try mlx.check(mlx.mlx_array_eval(tok));
         try testing.expectEqual(@as(u32, 0), mlx.mlx_array_data_uint32(tok).?[0]);
+    }
+}
+
+test "keyed_sample: 65-row wide UBTree verify batch matches per-row sampling" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const R = 65;
+    const V = 64;
+    var rows_buf: [R * V]f32 = undefined;
+    var positions: [R]u32 = undefined;
+    for (0..R) |r| {
+        positions[r] = @intCast(100 + r);
+        for (0..V) |v| {
+            rows_buf[r * V + v] = 4.0 * @sin(@as(f32, @floatFromInt(r * 7 + v)) * 0.31);
+        }
+    }
+    const logits = mlx.mlx_array_new_data(&rows_buf, &[_]c_int{ R, V }, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const p: Params = .{ .seed = 42, .temperature = 0.6, .top_p = 0.95, .top_k = 0 };
+    const batch = try sample(logits, p, &positions, s);
+    defer _ = mlx.mlx_array_free(batch);
+    try mlx.check(mlx.mlx_array_eval(batch));
+    const got = mlx.mlx_array_data_uint32(batch).?[0..R];
+    for ([_]usize{ 0, 32, 64 }) |r| {
+        const one_logits = mlx.mlx_array_new_data(rows_buf[r * V ..].ptr, &[_]c_int{ 1, V }, 2, .float32);
+        defer _ = mlx.mlx_array_free(one_logits);
+        const one = try sample(one_logits, p, &.{positions[r]}, s);
+        defer _ = mlx.mlx_array_free(one);
+        try mlx.check(mlx.mlx_array_eval(one));
+        try testing.expectEqual(mlx.mlx_array_data_uint32(one).?[0], got[r]);
     }
 }
