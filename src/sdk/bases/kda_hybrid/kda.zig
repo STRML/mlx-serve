@@ -262,7 +262,7 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
         z_proj = ref(p.z);
         a_proj = ref(p.a);
         b_proj = ref(p.b);
-    } else if (la.in.built() and (batch * seq_len <= 1 or (batch == 1 and seq_len <= kda_recurrence.MAX_WINDOW))) {
+    } else if (la.in.built() and (batch * seq_len <= 1 or (batch == 1 and (seq_len <= kda_recurrence.MAX_WINDOW or tree_table != null)))) {
         const all = try m.mm(&la.in.lin, x);
         in_all = all;
         qkv = mlx.mlx_array_new();
@@ -304,6 +304,21 @@ fn forwardWith(m: *Model, x: Array, la: *const Kda, e: *Entry, batch: c_int, seq
             try mlx.check(mlx.mlx_reshape(&e.spec_state_seq, r.state_seq, &[_]c_int{ seq_len, 1, num_v_heads, dv, dk }, 5, s));
             _ = mlx.mlx_array_free(r.state_seq);
         }
+        _ = mlx.mlx_array_free(e.conv_state);
+        e.conv_state = r.conv_state;
+        _ = mlx.mlx_array_free(e.ssm_state);
+        e.ssm_state = r.state;
+        return m.mm(&la.out, r.y);
+    }
+    // Full-rank KDA decode (bailing_hybrid): one dispatch per layer reading q|k|v, z, a, b from `in_all`.
+    if (tree_table == null and !capture and in_all.ctx != null and batch == 1 and seq_len == 1 and
+        la.a2.w.ctx == null and la.z2.w.ctx == null and la.a_log_h.ctx != null and la.dt_f32.ctx != null and
+        num_k_heads == num_v_heads and dk == 128 and dv == 128 and kernel == 4 and
+        e.initialized and e.ssm_state.ctx != null and e.conv_state.ctx != null)
+    full_step: {
+        const w = la.in.widths;
+        const r = (try kda_recurrence.decodeFull(s, in_all, w[0], w[0] + w[1], w[0] + w[1] + w[2], num_v_heads, e.conv_state, la.conv_w, la.a_log_h, la.dt_f32, e.ssm_state, la.norm_w, qkNormEps(m), c.kda_gate_lower_bound, c.rms_norm_eps)) orelse break :full_step;
+        defer _ = mlx.mlx_array_free(r.y);
         _ = mlx.mlx_array_free(e.conv_state);
         e.conv_state = r.conv_state;
         _ = mlx.mlx_array_free(e.ssm_state);

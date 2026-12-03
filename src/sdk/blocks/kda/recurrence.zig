@@ -6,6 +6,7 @@ const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const status = @import("../../util/system.zig");
+const sigmoidTableFor = @import("../mlp/fused_activations.zig").sigmoidTableFor;
 
 /// Value rows one threadgroup carries: 8 lanes each, at most two heads.
 const MAX_ROWS: c_int = 128;
@@ -311,6 +312,114 @@ fn decodeRows(s: mlx.mlx_stream, proj: mlx.mlx_array, off_ga: c_int, off_fa: c_i
     return out;
 }
 var decode_engaged = false;
+
+var decode_full_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var decode_full_engaged = false;
+var decode_full_launchable: [9]?bool = @splat(null);
+
+/// Single-dispatch KDA decode for full-rank gates (Ling 3.0 / bailing_hybrid): reads `q|k|v`, `z`, `a`, `b`
+/// directly from the row-joined projection `proj [1, T, PROJ_W]` (1 <= T <= 8), supports both `bf16` and `f32`
+/// recurrent state and both bounded-sigmoid (`lower_bound != 0`) and softplus (`lower_bound == 0`) decay gates.
+pub fn decodeFull(
+    s: mlx.mlx_stream,
+    proj: mlx.mlx_array,
+    off_z: c_int,
+    off_a: c_int,
+    off_b: c_int,
+    heads: c_int,
+    conv_state: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    state: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    qk_eps: f32,
+    lower_bound: f32,
+    norm_eps: f32,
+) !?DecodeOut {
+    if (!mlx.streamIsGpu(s)) return null;
+    const ps = mlx.getShape(proj);
+    const dt = mlx.mlx_array_dtype(proj);
+    const st_dt = mlx.mlx_array_dtype(state);
+    if (ps.len != 3 or ps[0] != 1 or ps[1] < 1 or ps[1] > STEP_ROWS or (dt != .bfloat16 and dt != .float16)) return null;
+    if (st_dt != .bfloat16 and st_dt != .float32) return null;
+    const t = ps[1];
+    const qkv = heads * 128;
+    if (mlx.mlx_array_dtype(conv_w) != dt or mlx.mlx_array_dtype(norm_w) != dt or mlx.mlx_array_size(norm_w) != 128) return null;
+    if (mlx.mlx_array_dtype(a_log) != .float32 or mlx.mlx_array_size(a_log) != @as(usize, @intCast(heads))) return null;
+    if (mlx.mlx_array_dtype(dt_bias) != .float32 or mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(qkv))) return null;
+    if (!std.mem.eql(c_int, mlx.getShape(conv_state), &[_]c_int{ 1, 3, 3 * qkv }) or mlx.mlx_array_dtype(conv_state) != dt) return null;
+    if (!std.mem.eql(c_int, mlx.getShape(state), &[_]c_int{ 1, heads, 128, 128 })) return null;
+
+    const launchable_at = &decode_full_launchable[@intCast(t)];
+    if (launchable_at.* == false) return null;
+    const kern = decode_full_kernel orelse blk: {
+        const ins = [_][*:0]const u8{ "proj", "conv_w", "a_log", "dt_bias", "norm_w", "consts", "conv_state", "state_in", "sigtab" };
+        const outs = [_][*:0]const u8{ "y", "conv_state_out", "state_out" };
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_kda_decode_full", iv, ov, kernelSource("kernels/kda/kda_decode_full.metal"), "", true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        decode_full_kernel = k;
+        break :blk k;
+    };
+    const sigtab = try sigmoidTableFor(s, dt);
+    const cv = [6]f32{ 1.0 / 128.0, qk_eps, norm_eps, lower_bound, 1.0 / 128.0, 1.0 / @sqrt(128.0) };
+    const consts = mlx.mlx_array_new_data(&cv, &[_]c_int{6}, 1, .float32);
+    defer _ = mlx.mlx_array_free(consts);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, t, qkv }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 3, 3 * qkv }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, heads, 128, 128 }, 4, st_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, decode_threads * heads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, decode_threads, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "StT", st_dt));
+    inline for (.{
+        .{ "TOK", t },
+        .{ "DK", 128 },
+        .{ "QKV", qkv },
+        .{ "PROJ_W", ps[2] },
+        .{ "OFF_Z", off_z },
+        .{ "OFF_A", off_a },
+        .{ "OFF_B", off_b },
+        .{ "BOUNDED", @as(c_int, @intFromBool(lower_bound != 0.0)) },
+    }) |ta| {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, ta[0], ta[1]));
+    }
+    const inputs = [_]mlx.mlx_array{ proj, conv_w, a_log, dt_bias, norm_w, consts, conv_state, state, sigtab };
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var out: DecodeOut = .{ .y = mlx.mlx_array_new(), .conv_state = mlx.mlx_array_new(), .state = mlx.mlx_array_new() };
+    errdefer inline for (.{ out.y, out.conv_state, out.state }) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try mlx.check(mlx.mlx_vector_array_get(&out.y, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.conv_state, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.state, ov, 2));
+    if (launchable_at.* == null) {
+        mlx.check(mlx.mlx_array_eval(out.state)) catch |e| {
+            if (e != error.MlxError or !mlx.takeErrorIf("Thread group size")) return e;
+            launchable_at.* = false;
+            inline for (.{ out.y, out.conv_state, out.state }) |a| {
+                _ = mlx.mlx_array_free(a);
+            }
+            return null;
+        };
+        launchable_at.* = true;
+    }
+    if (!decode_full_engaged) {
+        decode_full_engaged = true;
+        @import("../../util/log.zig").info("[kda] full-rank decode step engaged (T={d}, H={d}, bounded={})\n", .{ t, heads, lower_bound != 0.0 });
+    }
+    return out;
+}
 
 // ── tests ──────────────────────────────────────────────────────────────
 

@@ -111,20 +111,32 @@ pub fn moeCudaFormat(rows: c_int, gate: QuantMode, up: QuantMode, down: QuantMod
 
 pub const MoeDecodeDispatchArm = enum { rows, sorted, gather_qmv };
 
+/// Maximum single-slot verify rows routed to the fused rows kernels: sparse high-expert MoEs (E >= 256,
+/// e.g. Ling-3.0-flash E=512 K=8 where S=16 hits only ~1.12 rows per active expert) avoid the sorted-gather
+/// cliff up to 16 rows; denser expert pools keep 8.
+pub fn moeVerifyRowsMax(experts: c_int, top_k: c_int) c_int {
+    return if (experts >= 256 and top_k <= 16) 16 else 8;
+}
+
 /// ONE place decides the decode MoE arm: fused rows for S == 1 and
-/// 2 <= B <= 8, or B == 1 and 2 <= S <= 8 (verify), without expert bias or a clamp; the
+/// 2 <= B <= 8, or B == 1 and 2 <= S <= `moeVerifyRowsMax(experts, K)` (verify), without expert bias or a clamp; the
 /// single-row gatherQmv at B == 1; the sorted chain otherwise, and whenever a
 /// stand-in diagnostic wants the stock path.
-pub fn moeDecodeDispatchArm(B: c_int, S: c_int, K: c_int, has_expert_bias: bool, clamped: bool) MoeDecodeDispatchArm {
+pub fn moeDecodeDispatchArmFor(B: c_int, S: c_int, K: c_int, experts: c_int, has_expert_bias: bool, clamped: bool) MoeDecodeDispatchArm {
     // A per-expert bias or a clamped SwiGLU: the fused rows kernels apply neither, only the composed chain does.
     const composed = has_expert_bias or clamped;
     const total_inds: c_int = B * S * K;
     const do_sort = B * S > 1 or total_inds >= 64 or composed;
     const stock = composed or qwen4Standin().moe_gateup or qwen4Standin().moe_down;
     if (S == 1 and B >= 2 and B <= 8 and moeRowsFusedEnabled() and !stock) return .rows;
-    if (B == 1 and S >= 2 and S <= 8 and moeVerifyRowsEnabled() and !stock) return .rows;
+    if (B == 1 and S >= 2 and S <= moeVerifyRowsMax(experts, K) and moeVerifyRowsEnabled() and !stock) return .rows;
     if (do_sort) return .sorted;
     return .gather_qmv;
+}
+
+/// Default expert-count-agnostic wrapper (verify rows capped at 8).
+pub fn moeDecodeDispatchArm(B: c_int, S: c_int, K: c_int, has_expert_bias: bool, clamped: bool) MoeDecodeDispatchArm {
+    return moeDecodeDispatchArmFor(B, S, K, 0, has_expert_bias, clamped);
 }
 
 /// Row-axis twin of `gatherQmvGateUp` for the batched decode tick (S = 1,
@@ -179,7 +191,7 @@ pub fn gatherQmvGateUpRows(
     if (ish.len != 2) return null;
     const nrows: c_int = ish[0];
     const topk: c_int = ish[1];
-    if (nrows < 1 or nrows > 8 or topk < 1 or topk > 16) return null;
+    if (nrows < 1 or nrows > 16 or topk < 1 or topk > 16) return null;
     const xsh = mlx.getShape(x);
     if (xsh.len != 2 or xsh[0] != nrows or xsh[1] != K) return null;
     const sgs_per_tg: c_int = 8;

@@ -90,6 +90,8 @@ pub const SharedExpert = struct {
     gate: Linear,
     up: Linear,
     down: Linear,
+    /// Optional row-joined `[gate | up]` matmul; `gate` and `up` remain views of it.
+    gu: linear.Joined = .{},
     /// One logit per token whose sigmoid scales the shared expert (`shared_expert_gate`).
     gate_logit: Linear = .{},
     /// `gate_logit`'s weight as one contiguous `[hidden]` vector: the softmax router kernel dots it in at one row.
@@ -549,7 +551,7 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
     {
         reduced = true;
         shared_fused = shared_down != null or ungated_a4 != null;
-    } else if (gather_qmv_rows.moeDecodeDispatchArm(B, S, K, false, (w.clamp orelse 1) != 0) == .rows and
+    } else if (gather_qmv_rows.moeDecodeDispatchArmFor(B, S, K, w.experts, false, (w.clamp orelse 1) != 0) == .rows and
         useGatherQmv(w) and w.gate.s.ctx != null and w.up.s.ctx != null and w.down.s.ctx != null and
         try gatherQmvRows(w, g, &out, x, r, D, K, B, S))
     {
@@ -594,7 +596,13 @@ fn sharedDown(w: *const Moe.Weights, parent: *Graph, se: *const SharedExpert, x:
     var t = parent.scope();
     defer t.deinit();
     const g = &t;
-    if (!rows) return parent.keep(try se.down.forward(g, try swigluAct(w, g, try se.gate.forward(g, x), try se.up.forward(g, x), w.shared_limit_out)));
+    if (!rows) {
+        if (se.gu.built()) {
+            const gu = try se.gu.lin.forward(g, x);
+            return parent.keep(try se.down.forward(g, try swigluAct(w, g, try se.gu.part(g, gu, 0), try se.gu.part(g, gu, 1), w.shared_limit_out)));
+        }
+        return parent.keep(try se.down.forward(g, try swigluAct(w, g, try se.gate.forward(g, x), try se.up.forward(g, x), w.shared_limit_out)));
+    }
     return parent.keep(try se.down.forwardRows(g, try swigluAct(w, g, try se.gate.forwardRows(g, x), try se.up.forwardRows(g, x), w.shared_limit_out)));
 }
 

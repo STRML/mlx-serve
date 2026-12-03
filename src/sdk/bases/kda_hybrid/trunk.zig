@@ -746,8 +746,8 @@ const Loader = struct {
         w.a_log_h = try l.own(try astypeEval(a_log_raw, .float32, l.s));
         w.dt_f32 = try l.own(try astypeEval(dt_bias, .float32, l.s));
         for ([_]*Triple{ &qkv, &qkv_parts[0], &qkv_parts[1], &qkv_parts[2], &z, &a, &b, &o, &a2, &z2 }) |t| try l.transposed(t);
-        // Decode reads q|k|v and the first gate stages as one row-joined matmul; the parts become views of it.
-        if (glm and qkv.s.ctx != null) {
+        // Decode and tree verify read q|k|v and the gate projections as one row-joined matmul; the parts become views of it.
+        if ((glm or !c.streamed_bank) and qkv.s.ctx != null) {
             const group = [_][3]*Array{ .{ &qkv.w, &qkv.s, &qkv.b }, .{ &z.w, &z.s, &z.b }, .{ &a.w, &a.s, &a.b }, .{ &b.w, &b.s, &b.b } };
             if (try fused_rows.fuseRowGroup(&group, l.s)) |f| {
                 for ([_]Array{ f.w, f.s, f.b }) |x| _ = try l.own(x);
@@ -921,6 +921,17 @@ const Loader = struct {
             t.* = try l.kept(t.*);
         };
         for (&shared) |*t| try l.transposed(t);
+        var shared_gu: linear.Joined = .{};
+        if (shared[0].s.ctx != null and shared[1].s.ctx != null) {
+            const sgroup = [_][3]*Array{ .{ &shared[0].w, &shared[0].s, &shared[0].b }, .{ &shared[1].w, &shared[1].s, &shared[1].b } };
+            if (try fused_rows.fuseRowGroup(&sgroup, l.s)) |f| {
+                for ([_]Array{ f.w, f.s, f.b }) |x| _ = try l.own(x);
+                for (sgroup) |g| for (g) |x| {
+                    _ = try l.own(x.*);
+                };
+                shared_gu = .{ .lin = try l.lin(.{ .w = f.w, .s = f.s, .b = f.b }, c.hidden_size), .widths = f.widths };
+            }
+        }
         if (spec) |sp| for (banks, [_][2]u32{ .{ c.hidden_size, c.moe_intermediate_size }, .{ c.hidden_size, c.moe_intermediate_size }, .{ c.moe_intermediate_size, c.hidden_size } }) |t, io|
             try l.hooks.exl3.?.admit(&sp, t.w, t.s, t.b, c.num_experts, io[0], io[1]);
 
@@ -942,6 +953,7 @@ const Loader = struct {
                 .gate = try l.lin(shared[0], c.hidden_size),
                 .up = try l.lin(shared[1], c.hidden_size),
                 .down = try l.lin(shared[2], shared_inter),
+                .gu = shared_gu,
             },
             .top_k = @intCast(c.num_experts_per_tok),
             .experts = @intCast(c.num_experts),

@@ -40,6 +40,7 @@ const plugin_driver = @import("../../plugin/driver.zig");
 const mtp_mod = @import("../../../../sdk/spec/mtp/mtp.zig");
 const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
 const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
+const row_attn = @import("../../../../sdk/blocks/attention/row_attn.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
 
@@ -3088,7 +3089,7 @@ pub fn forwardBlock(
         defer _ = mlx.mlx_array_free(attn_out);
         if (mask) |m| {
             try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q, kv_k, kv_v, attn_scale, "array", m, lw.attn_sink, false, s));
-        } else {
+        } else if (lw.attn_sink.ctx == null and try row_attn.sdpaUnmasked(&attn_out, q, kv_k, kv_v, attn_scale, s)) {} else {
             try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q, kv_k, kv_v, attn_scale, "", none_mask, lw.attn_sink, false, s));
         }
 
