@@ -961,7 +961,7 @@ test "bailing_hybrid served: draft-tree verify and commit match serial decode al
 
         fn init(al: std.mem.Allocator, x: *transformer_mod.Transformer) !@This() {
             var self: @This() = .{
-                .kv = try transformer_mod.KVCache.init(al, &x.config, .{}),
+                .kv = try transformer_mod.KVCache.init(al, x.config.num_hidden_layers),
                 .ssm = try al.alloc(transformer_mod.SSMCacheEntry, x.config.num_hidden_layers),
                 .off = 0,
                 .ctx = undefined,
