@@ -136,7 +136,7 @@ fn verifySerialSamplesImpl(
 ) !CommittedArgmax {
     const vocab = mlx.getShape(logits)[2];
     // Keyed Gumbel-max runs all verify rows in one Metal launch instead of `rows` per-row slices and dispatches.
-    if (sampling.keyed and sampling.seed != null and sampling.temperature >= 0.01 and rows > 0 and rows <= 64 and mlx.streamIsGpu(s)) {
+    if (sampling.keyed and sampling.seed != null and sampling.temperature >= 0.01 and rows > 0 and rows <= 65 and mlx.streamIsGpu(s)) {
         var sliced: mlx.mlx_array = .{ .ctx = null };
         defer if (sliced.ctx != null) {
             _ = mlx.mlx_array_free(sliced);
@@ -157,7 +157,7 @@ fn verifySerialSamplesImpl(
             try mlx.check(mlx.mlx_where(&suppressed, m, neg_inf, rows_in, s));
             break :blk suppressed;
         } else rows_in;
-        var pos_buf: [64]u32 = undefined;
+        var pos_buf: [65]u32 = undefined;
         for (0..rows) |i| {
             pos_buf[i] = @intCast(sampling.position_base + base + (if (depth) |d| @as(usize, @intCast(d[i])) else i));
         }

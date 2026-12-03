@@ -364,7 +364,7 @@ pub const vars = struct {
     pub const DECODE_FWD_UBENCH_KV: Var = .{ .kind = .diag, .type = .int, .default = "0", .owner = "engines/mlx", .since = "26.8.11", .doc = "KV tokens prefilled before the forward ubench" };
     pub const DECODE_FWD_UBENCH_S: Var = .{ .kind = .diag, .type = .int, .default = "1", .owner = "engines/mlx", .since = "26.8.11", .doc = "rows per forward in the ubench" };
     pub const DECODE_FWD_UBENCH_TREE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "engines/mlx", .since = "26.10.1", .doc = "16-row ubench forwards as a spec tree" };
-    pub const MLX_SERVE_UBTREE_BUDGET: Var = .{ .kind = .diag, .type = .int, .default = "32", .owner = "engines/mlx", .since = "26.12.1", .doc = "draft-node budget (1..64) for wide UBTree verification on non-row-exact MoE trunks" };
+    pub const UBTREE_BUDGET: Var = .{ .kind = .diag, .type = .int, .default = "15", .owner = "engines/mlx", .since = "26.12.1", .doc = "draft-node budget (1..64) for wide UBTree verification on non-row-exact MoE trunks" };
     pub const DECODE_GRAPH_DUMP: Var = .{ .kind = .diag, .type = .text, .default = "unset", .owner = "engines/mlx", .since = "26.9.6", .doc = "path: print one decode forward's lazy graph" };
     pub const DECODE_PROFILE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "engines/mlx/diag", .since = "26.7.10", .doc = "per-layer decode profile (syncs every layer)" };
     pub const DFLASH_TRACE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "engines/mlx/spec/mtp", .since = "26.8.5", .doc = "DFlash per-round trace (exactly 1)" };

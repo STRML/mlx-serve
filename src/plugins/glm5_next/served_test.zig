@@ -959,16 +959,17 @@ test "bailing_hybrid served: draft-tree verify and commit match serial decode al
         off: usize,
         ctx: transformer_mod.ForwardCtx,
 
-        fn init(al: std.mem.Allocator, x: *transformer_mod.Transformer) !@This() {
-            var self: @This() = .{
+        fn init(self: *@This(), al: std.mem.Allocator, x: *transformer_mod.Transformer) !void {
+            self.* = .{
                 .kv = try transformer_mod.KVCache.init(al, x.config.num_hidden_layers),
                 .ssm = try al.alloc(transformer_mod.SSMCacheEntry, x.config.num_hidden_layers),
                 .off = 0,
-                .ctx = undefined,
+                .ctx = x.defaultCtx(),
             };
             for (self.ssm) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
-            self.ctx = .{ .cache = &self.kv, .moe_seq_offset = &self.off, .ssm_entries = self.ssm };
-            return self;
+            self.ctx.cache = &self.kv;
+            self.ctx.moe_seq_offset = &self.off;
+            self.ctx.ssm_entries = self.ssm;
         }
         fn deinit(self: *@This(), al: std.mem.Allocator) void {
             self.kv.deinit();
@@ -1003,7 +1004,8 @@ test "bailing_hybrid served: draft-tree verify and commit match serial decode al
 
     var g = ops.Graph.init(a, s);
     defer g.deinit();
-    var lane = try MakeLane.init(a, xfm);
+    var lane: MakeLane = undefined;
+    try lane.init(a, xfm);
     defer lane.deinit(a);
     const prompt = try g.fromSlice(i32, &prompt_ids, &.{ 1, prompt_ids.len });
     _ = try g.adopt(try xfm.forwardWith(&lane.ctx, prompt));
@@ -1040,7 +1042,8 @@ test "bailing_hybrid served: draft-tree verify and commit match serial decode al
             idx -= 1;
             path_toks[idx] = toks[@intCast(cur)];
         }
-        var ser = try MakeLane.init(a, xfm);
+        var ser: MakeLane = undefined;
+        try ser.init(a, xfm);
         defer ser.deinit(a);
         _ = try g.adopt(try xfm.forwardWith(&ser.ctx, prompt));
         var ser_out: mlx.mlx_array = undefined;
@@ -1072,7 +1075,8 @@ test "bailing_hybrid served: draft-tree verify and commit match serial decode al
     lane.off = anchor + kept_u.len;
 
     const next_got = try g.adopt(try xfm.forwardWith(&lane.ctx, try g.fromSlice(i32, &.{15}, &.{ 1, 1 })));
-    var ser = try MakeLane.init(a, xfm);
+    var ser: MakeLane = undefined;
+    try ser.init(a, xfm);
     defer ser.deinit(a);
     _ = try g.adopt(try xfm.forwardWith(&ser.ctx, prompt));
     for (kept_u) |r| _ = try g.adopt(try xfm.forwardWith(&ser.ctx, try g.fromSlice(i32, &.{toks[r]}, &.{ 1, 1 })));

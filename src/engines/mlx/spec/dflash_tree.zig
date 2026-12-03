@@ -24,8 +24,8 @@ pub const VERIFY_PIPELINE_LAYERS: u32 = 4;
 pub const DFLASH_TREE_W = 16;
 /// Maximum rows of a wide UBTree verify (root + up to 64 draft nodes).
 pub const DFLASH_TREE_MAX_W = 65;
-/// Default draft nodes for wide UBTree MoE verification (32 non-root nodes + 1 root = 33 rows).
-pub const UBTREE_WIDE_DEFAULT_NODES: usize = 32;
+/// Default draft nodes for wide UBTree MoE verification (15 non-root nodes + 1 root = 16 rows).
+pub const UBTREE_WIDE_DEFAULT_NODES: usize = 15;
 /// Context tokens that must back a copied continuation (TensorFold's
 /// "confident" bar: shorter backing lost more rounds than it won at 4k-16k).
 pub const DFLASH_COPY_MATCH = 24;
@@ -63,7 +63,7 @@ pub fn dflashTreeNodesFor(xfm: *const transformer_mod.Transformer, model: *const
     const ub = model.config.ubtree orelse return base;
     if (xfm.config.rowExactArch()) return @min(base, ub.tree_budget);
     const cap: usize = @min(@as(usize, ub.tree_budget), DFLASH_TREE_MAX_W - 1);
-    const req = env.int(.MLX_SERVE_UBTREE_BUDGET, usize, UBTREE_WIDE_DEFAULT_NODES);
+    const req = env.int(.UBTREE_BUDGET, usize, UBTREE_WIDE_DEFAULT_NODES);
     return @max(@as(usize, 1), @min(req, cap));
 }
 
