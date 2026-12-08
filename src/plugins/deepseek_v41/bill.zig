@@ -12,6 +12,8 @@ const outside_model = @import("../../sdk/quant/outside_model.zig");
 
 const PREFILL_RUNTIME_FLOOR_BYTES = @import("../../sdk/bill/prefill.zig").PREFILL_RUNTIME_FLOOR_BYTES;
 
+pub const prefill_max: u32 = 8192;
+
 /// A prompt pass's working set (`dsv41_mod.prefillBytes`) over the plugin's config.
 pub fn prefillAt(c: *const cfg_mod.Config, seq: u64, chunk: u64) u64 {
     return dsv41_mod.prefillBytes(c, kvPerToken(c), seq, chunk, PREFILL_RUNTIME_FLOOR_BYTES);
@@ -25,8 +27,8 @@ pub const stream_context: u64 = 16384;
 pub const stream_context_rungs = [_]u64{ 262144, 131072, 65536, 32768 };
 /// The fewest prompt slot rows an auto context keeps.
 pub const stream_min_rows: u32 = 16;
-/// The rows of one streamed prompt call: each layer's routed experts are read once a call.
-pub const stream_call_rows: usize = 16384;
+/// Each streamed prompt call reads a layer's routed experts once.
+pub const stream_call_rows: usize = prefill_max;
 /// Positions a request generates past its prompt (the decode phase's state).
 pub const stream_generation: u64 = 8192;
 /// What the box keeps unplanned beside the host's wired-limit margin: the stop under the ceiling, and the host side
@@ -118,9 +120,10 @@ test "dsv41 bill: a bank's budget follows the host's ceiling, the device's only 
     c.dsv41_n_engram_layers = 1;
     const at240 = streamBudget(&c, 1 << 20, 8 * GiB, 20 * GiB, 240 * GiB);
     const at300 = streamBudget(&c, 1 << 20, 8 * GiB, 20 * GiB, 300 * GiB);
+    try std.testing.expect(stream_call_rows <= prefill_max);
     try std.testing.expectEqual(60 * GiB, at300.prompt - at240.prompt);
     try std.testing.expectEqual(60 * GiB, at300.decode - at240.decode);
-    try std.testing.expectEqual(240 * GiB - 8 * GiB - stream_host_bytes - engramStore(&c) - 20 * GiB, at240.prompt + prefillAt(&c, 1 << 20, stream_call_rows));
+    try std.testing.expectEqual(240 * GiB - 8 * GiB - stream_host_bytes - engramStore(&c) - 20 * GiB, at240.prompt + prefillAt(&c, 1 << 20, prefill_max));
     const device = streamBudget(&c, 1 << 20, 8 * GiB, 20 * GiB, 0);
     const own = streamBudget(&c, 1 << 20, 8 * GiB, 20 * GiB, @as(u64, mlx.maxRecommendedWorkingSet()));
     try std.testing.expectEqual(own.prompt, device.prompt);

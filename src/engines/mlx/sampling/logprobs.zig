@@ -260,11 +260,12 @@ test "promptLogprobs: no vocab-wide array outlives its use, so the top-k sort is
         out.deinit(allocator);
     }
 
-    // Every earlier command buffer done, so their completion handlers' frees are not inside the measured window.
+    // Finish earlier frees and start the measurement with an empty buffer cache.
     try mlx.check(mlx.mlx_synchronize(s));
+    try mlx.check(mlx.mlx_clear_cache());
     var base: usize = 0;
     try mlx.check(mlx.mlx_get_active_memory(&base));
-    _ = mlx.mlx_reset_peak_memory();
+    try mlx.check(mlx.mlx_reset_peak_memory());
     try promptLogprobs(allocator, logits, &ids, 5, s, &out);
     var peak: usize = 0;
     try mlx.check(mlx.mlx_get_peak_memory(&peak));

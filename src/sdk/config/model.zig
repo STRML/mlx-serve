@@ -1020,7 +1020,7 @@ pub const ModelConfig = struct {
     /// chunk replays a window through its decoder layers, reading their whole expert banks, and fuller expert tiles
     /// pay; past 8192 its per-row costs grow).
     pub fn prefillChunkMax(self: *const ModelConfig) u32 {
-        return if (self.isDsv41()) 8192 else 0;
+        return if (self.isDsv41()) @import("../../plugins/deepseek_v41/bill.zig").prefill_max else 0;
     }
 
     /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included. A model that sizes its own
